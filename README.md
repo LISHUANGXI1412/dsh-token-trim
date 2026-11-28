@@ -1,5 +1,7 @@
 # dsh-token-trim
 
+> 如果这个插件帮到了你，欢迎给仓库点个 Star ⭐：https://github.com/LISHUANGXI1412/dsh-token-trim
+
 Trim tool results **before they enter the model context** — structural summaries, head/tail caps, repeat
 deltas, and an artifact spill you can search back. Ships with a context index and a **measured savings view**
 inside the conversation.
