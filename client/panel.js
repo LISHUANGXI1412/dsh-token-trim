@@ -198,7 +198,10 @@ window.__ModuleLoader__.load({
         } catch {}
         let id = 'en'
         try {
-          id = ctx.locale.getLocale().id
+          // LocaleSnapshot has `active` (not `id`); the old `.id` read was always
+          // undefined, which pinned every panel to English.
+          const snap = typeof ctx.locale.getLocale === 'function' ? ctx.locale.getLocale() : ctx.locale.getSnapshot()
+          id = String((snap && (snap.active || snap.id || snap.locale)) || id)
         } catch {}
         const dict = id === 'zh' ? ZH : EN
         return dict[key] || fallback || key
