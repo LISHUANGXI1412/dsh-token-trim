@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Token trim",
+    "description": "Structural summaries, truncation and a context index before tool results enter the context."
+  }
+}
