@@ -314,7 +314,7 @@ export function apply(ctx, config = {}) {
           mode = 'unchanged'
         } else if (handlesDelta) {
           const { added, removed } = T.lineDiff(prev.text, base)
-          const delta = T.formatDelta(added, removed, prev.ref)
+          const delta = T.formatDelta(added, removed, prev.ref, id)
           if (delta.length < base.length * 0.6) { visible = delta; mode = 'delta' }
         }
       }

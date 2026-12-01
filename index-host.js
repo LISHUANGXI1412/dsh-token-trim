@@ -42,6 +42,8 @@ const DEFAULTS = {
   manifestLines: 500,
   maxTrackedPaths: 300,
   trimManifest: path.join(homedir(), '.dsh', 'token-trim', 'manifest.jsonl'),
+  // 索引里“原文在哪”的提示必须指向真实落盘目录（0.1.0 起从 token-guard 改名到 token-trim）
+  artifactDir: path.join(homedir(), '.dsh', 'token-trim', 'artifacts'),
   auditManifest: path.join(homedir(), '.dsh', 'token-trim', 'index-manifest.jsonl'),
 }
 
@@ -66,6 +68,7 @@ function normalizeConfig(config = {}) {
     manifestLines: pickInt(cfg.manifestLines, DEFAULTS.manifestLines, 1, 2000),
     maxTrackedPaths: pickInt(cfg.maxTrackedPaths, DEFAULTS.maxTrackedPaths, 40, 2000),
     trimManifest: path.resolve(String(cfg.trimManifest ?? cfg.tokenGuardManifest ?? DEFAULTS.trimManifest)),
+    artifactDir: path.resolve(String(cfg.artifactDir ?? DEFAULTS.artifactDir)),
     auditManifest: path.resolve(String(cfg.auditManifest ?? DEFAULTS.auditManifest)),
     cwd,
     // 工作区根：工作区内的路径原样显示；工作区外 + 用户目录降级（B2）
@@ -73,7 +76,7 @@ function normalizeConfig(config = {}) {
   }
 }
 
-// 可选依赖：拿不到 systemPrompt 服务时退化为"只记账"
+// 防御式取值：正常组合里 inject 已保证 systemPrompt 存在，这里只兜宿主未注入的异常态
 function resolveSystemPrompt(ctx) {
   try {
     if (typeof ctx?.get === 'function') {
@@ -89,7 +92,8 @@ function resolveSystemPrompt(ctx) {
 }
 
 export const name = 'dsh-token-trim-index'
-// systemPrompt 是可选依赖：主路径用全局 section；服务不在本层时退化到 agent.ctx（见 installInjection）
+// systemPrompt 是**硬依赖**（见下面的 inject）：宿主没有该服务时本插件整体不加载。
+// installInjection 里的 per-agent 分支只兜“全局 section 注册失败（如重名/权限）”，不是缺服务。
 export const inject = ['tools', 'systemPrompt']
 
 export function apply(ctx, config = {}) {
@@ -232,7 +236,7 @@ export function apply(ctx, config = {}) {
       }
     }
     state.injection = 'agent'
-    // 退化：服务不在本层时，挂到每个 agent 的 scope 上（dsh-memory-local 的写法）
+    // 退化：全局 section 注册失败（如重名）时，挂到每个 agent 的 scope 上（dsh-memory-local 的写法）
     on('agent/created', (payload) => {
       try {
         const agent = payload?.agent

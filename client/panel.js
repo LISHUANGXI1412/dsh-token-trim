@@ -292,6 +292,10 @@ window.__ModuleLoader__.load({
       const [auto, setAuto] = React.useState(true)
       const [updatedAt, setUpdatedAt] = React.useState(0)
 
+      // 回放元信息 + 失败退避：失败后 5s→10s→…→300s 再试，避免每 5 秒重跑一次
+      // （每次回放要在 worker 里解压最多 32MB × N 的会话日志）。
+      const replayMeta = React.useRef({ at: 0, records: -1, retryAt: 0, retryDelay: 5000 })
+
       const load = React.useCallback(function (force, silent) {
         if (!silent) setBusy(true)
         return Promise.all([
@@ -304,6 +308,7 @@ window.__ModuleLoader__.load({
             if (results[1]) setStatus(results[1])
             if (results[2]) setBill(results[2])
             setUpdatedAt(Date.now())
+            setError('')
           })
           .catch(function (cause) { setError(String(cause && cause.message ? cause.message : cause)) })
           .then(function () { if (!silent) setBusy(false) })
@@ -312,8 +317,18 @@ window.__ModuleLoader__.load({
       const runReplay = React.useCallback(function (silent) {
         if (!silent) setReplayBusy(true)
         return api.replay()
-          .then(function (value) { setReplay(value) })
-          .catch(function (cause) { setError(String(cause && cause.message ? cause.message : cause)) })
+          .then(function (value) {
+            setReplay(value)
+            setError('')
+            replayMeta.current.retryAt = 0
+            replayMeta.current.retryDelay = 5000
+          })
+          .catch(function (cause) {
+            setError(String(cause && cause.message ? cause.message : cause))
+            const meta = replayMeta.current
+            meta.retryAt = Date.now() + meta.retryDelay
+            meta.retryDelay = Math.min(meta.retryDelay * 2, 300000)
+          })
           .then(function () { setReplayBusy(false) })
       }, [api])
 
@@ -338,16 +353,21 @@ window.__ModuleLoader__.load({
       }, [auto, load])
 
       // 回放很贵（解压日志在 worker 里也要 2–5 秒）：首次进入自动跑一次，之后最多 60 秒一次，
-      // 且同一条改写批次不重复跑。忙碌时跳过，避免排队。
-      const replayMeta = React.useRef({ at: 0, records: -1 })
+      // 且同一条改写批次不重复跑。忙碌时跳过，避免排队。失败走退避，不每 5 秒重跑。
       React.useEffect(function () {
         if (!data || !auto || replayBusy) return
         const records = data.records || 0
+        const now = Date.now()
         const first = replay === null
         const changed = records !== replayMeta.current.records
-        const elapsed = Date.now() - replayMeta.current.at
-        if (!first && !(changed && elapsed > 60000)) return
-        replayMeta.current = { at: Date.now(), records }
+        const elapsed = now - replayMeta.current.at
+        if (first) {
+          if (now < (replayMeta.current.retryAt || 0)) return
+        } else if (!(changed && elapsed > 60000)) {
+          return
+        }
+        replayMeta.current.at = now
+        replayMeta.current.records = records
         runReplay(true)
       }, [data, auto, replay, replayBusy, runReplay])
 

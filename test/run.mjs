@@ -3,7 +3,14 @@ import assert from 'node:assert'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import crypto from 'node:crypto'
+import { createRequire } from 'node:module'
 import { apply } from '../index.js'
+
+const require = createRequire(import.meta.url)
+const T = require('../lib/transforms.cjs')
+const R = require('../lib/index/render.cjs')
+const sha16 = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16)
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'token-guard-test-'))
 const seen = { next: 0, accept: [] }
@@ -89,14 +96,63 @@ test('同调用重跑且内容未变 → 未变指针', async (h) => {
   assert.ok(r2.content[0].text.includes('未变'), `应返回未变，实际: ${r2.content[0].text.slice(0, 80)}`)
 })
 
-test('同调用内容变了 → 差异', async (h) => {
+test('同调用内容变了 → 差异头必须带新 artifact id', async (h) => {
   const base = Array.from({ length: 800 }, (_, i) => `row ${i} ` + 'z'.repeat(20)).join('\n')
   const exec = { name: 'job_output', callId: 'c6', arguments: '{"job":"j1"}' }
   await run(h, exec, text(base))
   const changed = base + '\nERROR: something new happened'
-  const r2 = await run(h, exec, text(changed))
+  const r2 = await run(h, { ...exec, callId: 'c6b' }, text(changed))
   const out = r2.content[0].text
-  assert.ok(out.includes('同比') || out.includes('未变'), `应返回差异或未变，实际: ${out.slice(0, 80)}`)
+  const id = sha16(changed)
+  assert.ok(out.includes('同比'), `必须走差异分支，实际: ${out.slice(0, 120)}`)
+  assert.ok(!out.startsWith('[未变'), `不应走未变分支，实际: ${out.slice(0, 120)}`)
+  assert.ok(out.includes(`全文 artifact ${id}`), `差异头必须带新 artifact id ${id}，实际: ${out.split('\n')[0]}`)
+  assert.ok(fs.existsSync(path.join(tmp, 'artifacts', id + '.txt')), '差异指向的 artifact 必须真的落盘')
+})
+
+test('read 同参重跑小改 → 差异头带 sha16(新原文) 且不落到未变', async (h) => {
+  const base = Array.from({ length: 200 }, (_, i) => 'line ' + i).join('\n')
+  const exec = { name: 'read', callId: 'd1', arguments: '{"file_path":"a.txt"}' }
+  await run(h, exec, text(base))
+  const changed = base.replace('line 5', 'line 5 changed')
+  const r2 = await run(h, { ...exec, callId: 'd2' }, text(changed))
+  const out = r2.content[0].text
+  const id = sha16(changed)
+  assert.ok(out.startsWith('[同比'), `必须走差异分支，实际: ${out.slice(0, 120)}`)
+  assert.ok(out.includes(`全文 artifact ${id}`), `差异头必须带新 artifact id，实际: ${out.split('\n')[0]}`)
+  assert.ok(fs.existsSync(path.join(tmp, 'artifacts', id + '.txt')), 'artifact 应已落盘')
+})
+
+test('截断点落在代理对之间时不产生半个 emoji', async () => {
+  // head 切点 = floor(100*0.72) = 72，把 emoji 放在 71/72 之间
+  const original = 'a'.repeat(71) + '😀' + 'b'.repeat(3000)
+  const r = T.capHeadTail(original, 100, 'abcdef1234567890')
+  assert.equal(r.capped, true)
+  const headEnd = r.text.indexOf('\n[…')
+  const head = r.text.slice(0, headEnd)
+  assert.equal(head.length, 71, 'head 应退回一个 code unit，实际 ' + head.length)
+  assert.ok(!/[\uD800-\uDBFF]$/.test(head), 'head 不应以孤立高代理结尾')
+  assert.ok(!Buffer.from(r.text, 'utf8').includes(Buffer.from([0xef, 0xbf, 0xbd])), 'UTF-8 里不应出现 U+FFFD')
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(r.text), '不应有孤立高代理')
+  assert.ok(!/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(r.text), '不应有孤立低代理')
+  // 边界函数本身：头切在高代理之后要退回，尾切在低代理之前要前进
+  assert.equal(T.safeHeadEnd('ab😀cd', 3), 2)
+  assert.equal(T.safeTailStart('ab😀cd', 3), 2)
+  assert.equal(T.safeHeadEnd('abcdef', 3), 3)
+  assert.equal(T.safeTailStart('abcdef', 3), 3)
+  // 摘要里的 60 字截断同样不能切半个
+  const summary = T.summarizeJson({ data: { v: 'x'.repeat(59) + '😀' + 'z'.repeat(10) } })
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(summary.data.v), '摘要字符串不应切半个 emoji')
+})
+
+test('上下文索引的取回提示用真实 artifact 目录（不再是 token-guard）', async () => {
+  const artifacts = [{ id: 'abcdef123456', tool: 'pwsh', target: 'x.log', size: '2.5K', status: 'trunc' }]
+  const custom = R.buildIndex({ paths: ['E:\\work\\a.txt'], artifacts, limits: { artifactDir: 'D:\\custom\\artifacts' } })
+  assert.ok(custom.text.includes('D:\\custom\\artifacts'), custom.text)
+  assert.ok(!custom.text.includes('token-guard'), '不应再出现废弃目录: ' + custom.text)
+  const dflt = R.buildIndex({ paths: [], artifacts, limits: {} })
+  assert.ok(/token-trim[\\/]artifacts/.test(dflt.text), '默认应指向 token-trim/artifacts: ' + dflt.text)
+  assert.ok(dflt.text.includes('<id>.txt'), '提示应保留 <id>.txt 占位')
 })
 
 test('cordis 准 JSON（字符串含裸换行）能摘要', async (h) => {
