@@ -15,17 +15,18 @@ const sha16 = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'token-guard-test-'))
 const seen = { next: 0, accept: [] }
 let lastTool = null
+let lastHandlers = null
+let lastTools = null
 
 function makeCtx(config) {
-  let handler = null
-  let tool = null
+  const handlers = {}
+  const tools = {}
   const ctx = {
     on(event, fn) {
-      assert.equal(event, 'tools/post-execute')
-      handler = fn
+      handlers[event] = fn
     },
     tools: {
-      register(def) { tool = def },
+      register(def) { tools[def.name] = def },
     },
   }
   apply(ctx, {
@@ -33,9 +34,9 @@ function makeCtx(config) {
     manifest: path.join(tmp, 'manifest.jsonl'),
     ...config,
   })
-  assert.ok(handler, 'handler 未注册')
-  assert.ok(tool, 'guard_query 未注册')
-  return { handler, tool }
+  assert.ok(handlers['tools/post-execute'], 'handler 未注册')
+  assert.ok(tools.guard_query, 'guard_query 未注册')
+  return { handler: handlers['tools/post-execute'], handlers, tool: tools.guard_query, tools }
 }
 
 async function run(handler, exec, result) {
@@ -281,6 +282,247 @@ test('显式 caps 0 的工具不截（read / guard_query）', async (h) => {
   }
 })
 
+// ---------- 0.3.0：重点行保底 + 省略区索引 ----------
+
+test('中间区的关键行不会被头尾截断丢掉', async (h) => {
+  const ls = []
+  for (let i = 1; i <= 1200; i += 1) {
+    ls.push(i === 600 ? 'ERROR: needle_in_the_middle at src/x.ts:42' : `noise ${i} ` + 'n'.repeat(30))
+  }
+  const original = ls.join('\n')
+  const r = await run(h, { name: 'pwsh', callId: 'sal1', arguments: '{"command":"t"}' }, text(original))
+  const out = r.content[0].text
+  assert.ok(out.includes('needle_in_the_middle'), '关键行应被保留，实际前 200 字: ' + out.slice(0, 200))
+  assert.ok(out.includes('[重点行'), '应有重点行区块')
+  assert.ok(/600: ERROR: needle_in_the_middle/.test(out), '重点行应带原始行号')
+  assert.ok(out.includes('[省略区索引'), '应有省略区索引')
+  assert.ok(out.length <= 2500 * 1.2, '超出预算太多: ' + out.length)
+})
+
+test('重点行优先于行号位置：错误在开头附近也能带上行号', async (h) => {
+  const ls = []
+  for (let i = 1; i <= 900; i += 1) ls.push(i === 300 ? 'TypeError: cannot read x' : `row ${i} ` + 'a'.repeat(40))
+  const original = ls.join('\n')
+  const r = await run(h, { name: 'grep', callId: 'sal2', arguments: '{"pattern":"x"}' }, text(original))
+  const out = r.content[0].text
+  assert.ok(out.includes('300: TypeError: cannot read x'), '应保留并标注行号: ' + out.slice(0, 300))
+})
+
+test('结构索引落盘在 maps/ 而不是 artifacts/，且不给 .txt 列表添乱', async (h) => {
+  const original = Array.from({ length: 1500 }, (_, i) => `l${i} ` + 'z'.repeat(25)).join('\n')
+  const r = await run(h, { name: 'pwsh', callId: 'map1', arguments: '{"command":"m"}' }, text(original))
+  const id = r.content[0].text.match(/artifact ([0-9a-f]+)/)[1]
+  const mapFile = path.join(tmp, 'maps', id + '.map.json')
+  assert.ok(fs.existsSync(mapFile), 'map 应落盘')
+  const map = JSON.parse(fs.readFileSync(mapFile, 'utf8'))
+  assert.ok(Array.isArray(map.segments) && map.segments.length >= 1, '应有分段')
+  const txtFiles = fs.readdirSync(path.join(tmp, 'artifacts'))
+  assert.ok(txtFiles.every((f) => f.endsWith('.txt')), 'artifacts 目录应只有 .txt: ' + txtFiles.join(','))
+})
+
+test('guard_query(id) 无参给结构索引，section=N 能直接取回被省略的段', async (h) => {
+  const original = Array.from({ length: 1500 }, (_, i) => `l${i} ` + 'q'.repeat(25)).join('\n')
+  const r = await run(h, { name: 'pwsh', callId: 'sec1', arguments: '{"command":"s"}' }, text(original))
+  const id = r.content[0].text.match(/artifact ([0-9a-f]+)/)[1]
+  const index = await lastTool.execute({ id })
+  assert.ok(index.includes('结构索引'), index.slice(0, 120))
+  assert.ok(index.includes('section=1'), '索引应告诉模型怎么取: ' + index.slice(0, 300))
+  const seg = await lastTool.execute({ id, section: 1 })
+  const map = JSON.parse(fs.readFileSync(path.join(tmp, 'maps', id + '.map.json'), 'utf8'))
+  const g = map.segments[0]
+  assert.ok(seg.includes(`${g.from}: `), `section=1 应从第 ${g.from} 行开始: ` + seg.slice(0, 160))
+  assert.ok(seg.includes('共 1500 行'), seg.slice(0, 120))
+})
+
+test('省略区索引覆盖全部被丢弃的行（没有"看不见的省略区"）', async (h) => {
+  const ls = []
+  for (let i = 1; i <= 2000; i += 1) ls.push(i % 97 === 0 ? `ERROR: e${i} at f.ts:${i}` : `line ${i} ` + 'w'.repeat(30))
+  const original = ls.join('\n')
+  const r = await run(h, { name: 'pwsh', callId: 'cov1', arguments: '{"command":"c"}' }, text(original))
+  const id = r.content[0].text.match(/artifact ([0-9a-f]+)/)[1]
+  const map = JSON.parse(fs.readFileSync(path.join(tmp, 'maps', id + '.map.json'), 'utf8'))
+  assert.ok(map.dropped.length > 4, '构造应产生多于 4 个碎片区间: ' + map.dropped.length)
+  const covered = (n) => map.segments.some((g) => n >= g.from && n <= g.to)
+  const uncovered = []
+  for (const [a, b] of map.dropped) for (let n = a; n <= b; n += 1) if (!covered(n)) uncovered.push(n)
+  assert.equal(uncovered.length, 0, '存在未进索引的省略行: ' + uncovered.slice(0, 10).join(','))
+})
+
+test('guard_query(around) 围绕行号取回', async (h) => {
+  const ls = []
+  for (let i = 1; i <= 800; i += 1) ls.push(i === 401 ? 'FATAL: boom' : `line ${i}`)
+  const r = await run(h, { name: 'pwsh', callId: 'ar1', arguments: '{"command":"a"}' }, text(ls.join('\n')))
+  const id = r.content[0].text.match(/artifact ([0-9a-f]+)/)[1]
+  const out = await lastTool.execute({ id, around: 401, context: 3 })
+  assert.ok(out.includes('FATAL: boom'), out.slice(0, 200))
+  assert.ok(out.includes('398: line 398') && out.includes('404: line 404'), '窗口应覆盖 ±3: ' + out.slice(0, 300))
+})
+
+test('取回会写入 manifest 的 fetch 记录（取回率可度量）', async (h) => {
+  const original = Array.from({ length: 1200 }, (_, i) => `r${i} ` + 'v'.repeat(25)).join('\n')
+  const r = await run(h, { name: 'pwsh', callId: 'fm1', arguments: '{"command":"f"}' }, text(original))
+  const id = r.content[0].text.match(/artifact ([0-9a-f]+)/)[1]
+  await lastTool.execute({ id, section: 1 })
+  const mf = fs.readFileSync(path.join(tmp, 'manifest.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  const fetch = mf.filter((e) => e.mode === 'fetch' && e.id === id).pop()
+  assert.ok(fetch, '应有 fetch 记录')
+  assert.equal(fetch.kind, 'section')
+  assert.ok(fetch.returnedChars > 0)
+})
+
+test('salience=false 时退回纯头尾截断（可回滚）', async (h3) => {
+  const original = Array.from({ length: 1200 }, (_, i) => `x${i} ` + 'c'.repeat(30)).join('\n')
+  const r = await run(h3, { name: 'pwsh', callId: 'off1', arguments: '{"command":"o"}' }, text(original))
+  const out = r.content[0].text
+  assert.ok(!out.includes('[重点行'), '关闭后不应有重点行区块')
+  assert.ok(!out.includes('[省略区索引'), '关闭后不应有索引')
+  assert.ok(out.includes('省略'), '仍应有省略提示')
+})
+
+// ---------- 0.3.0：尾部横幅 / 自足指针 / 重跑闭环 ----------
+
+test('截断结果的最后一行有"不完整"横幅（模型的注意力在尾部）', async (h) => {
+  const original = Array.from({ length: 1200 }, (_, i) => `line ${i} ` + 'b'.repeat(30)).join('\n')
+  const r = await run(h, { name: 'pwsh', callId: 'tb1', arguments: '{"command":"x"}' }, text(original))
+  const out = r.content[0].text
+  const lastLine = out.trim().split('\n').pop()
+  assert.ok(lastLine.includes('本结果不完整'), '最后一行应是横幅，实际: ' + lastLine)
+  assert.ok(/guard_query\(\w+\)/.test(lastLine), '横幅应带可执行的取回调用')
+})
+
+test('未变指针自足：带行数、首行与 id，不依赖前文', async (h) => {
+  const original = Array.from({ length: 900 }, (_, i) => (i === 0 ? 'HEADER LINE' : `row ${i} `) + 'z'.repeat(20)).join('\n')
+  const exec = { name: 'pwsh', callId: 'u2', arguments: '{"command":"same"}' }
+  await run(h, exec, text(original))
+  const r2 = await run(h, exec, text(original))
+  const out = r2.content[0].text
+  assert.ok(out.startsWith('[未变'), out.slice(0, 80))
+  assert.ok(/共 900 行/.test(out), '应带行数: ' + out.slice(0, 160))
+  assert.ok(out.includes('首行: HEADER LINE'), '应带首行摘要: ' + out.slice(0, 160))
+  assert.ok(/全文 artifact [0-9a-f]{16}/.test(out), '应带 artifact id')
+})
+
+test('差异头带取回指引，并声明未变化部分不在上下文', async (h) => {
+  const base = Array.from({ length: 800 }, (_, i) => `row ${i} ` + 'z'.repeat(20)).join('\n')
+  const exec = { name: 'job_output', callId: 'd3', arguments: '{"job":"j"}' }
+  await run(h, exec, text(base))
+  const r2 = await run(h, { ...exec, callId: 'd4' }, text(base + '\nERROR: new'))
+  const out = r2.content[0].text
+  assert.ok(out.startsWith('[同比'), out.slice(0, 80))
+  assert.ok(out.includes('未变化部分不在本上下文'), out.split('\n')[0])
+  assert.ok(/guard_query\([0-9a-f]{16}/.test(out.split('\n')[0]), out.split('\n')[0])
+})
+
+test('重跑闭环：同目标再调用时主动交代"上次被截断、这次不覆盖"', async (h) => {
+  const file = 'E:\\work\\a.log'
+  const big = Array.from({ length: 1500 }, (_, i) => (i === 700 ? 'ERROR: middle' : `n ${i} `) + 'c'.repeat(25)).join('\n')
+  const first = await run(h, { name: 'pwsh', callId: 'rc1', arguments: JSON.stringify({ command: `Get-Content '${file}'` }) }, text(big))
+  assert.ok(first.content[0].text.includes('省略区索引'), '第一枪应被截断并带索引')
+  const second = await run(h, { name: 'pwsh', callId: 'rc2', arguments: JSON.stringify({ command: `Select-String -Path '${file}' -Pattern error` }) }, text('ERROR: middle'))
+  const out = second.content[0].text
+  assert.ok(out.includes('承接上次'), '窄化重跑应收到交接提示: ' + out.slice(0, 160))
+  assert.ok(/未进入上下文/.test(out), out.slice(-200))
+})
+
+test('重跑闭环只交接一次，且不误伤别的目标', async (h) => {
+  const a = 'E:\\work\\a.log'
+  const b = 'E:\\work\\b.log'
+  const big = Array.from({ length: 1500 }, (_, i) => `n ${i} ` + 'd'.repeat(25)).join('\n')
+  await run(h, { name: 'pwsh', callId: 'r1', arguments: JSON.stringify({ command: `Get-Content '${a}'` }) }, text(big))
+  const other = await run(h, { name: 'pwsh', callId: 'r2', arguments: JSON.stringify({ command: `Select-String -Path '${b}' -Pattern x` }) }, text('short b'))
+  assert.ok(!other.content[0].text.includes('承接上次'), '别的文件不应收到交接')
+  const first = await run(h, { name: 'pwsh', callId: 'r3', arguments: JSON.stringify({ command: `Select-String -Path '${a}' -Pattern x` }) }, text('short a'))
+  assert.ok(first.content[0].text.includes('承接上次'), '同文件应收到交接')
+  const again = await run(h, { name: 'pwsh', callId: 'r4', arguments: JSON.stringify({ command: `Select-String -Path '${a}' -Pattern y` }) }, text('short a2'))
+  assert.ok(!again.content[0].text.includes('承接上次'), '同一次截断只交接一次')
+})
+
+test('重跑闭环按 agent 隔离（子 agent 不背父 agent 的账）', async (h) => {
+  const file = 'E:\\work\\s.log'
+  const big = Array.from({ length: 1500 }, (_, i) => `n ${i} ` + 'f'.repeat(25)).join('\n')
+  await run(h, { name: 'pwsh', agent: { id: 'parent' }, callId: 'a1', arguments: JSON.stringify({ command: `Get-Content '${file}'` }) }, text(big))
+  const child = await run(h, { name: 'pwsh', agent: { id: 'child' }, callId: 'a2', arguments: JSON.stringify({ command: `Select-String -Path '${file}' -Pattern x` }) }, text('child short'))
+  assert.ok(!child.content[0].text.includes('承接上次'), '子 agent 不应收到父 agent 的交接')
+  const parent = await run(h, { name: 'pwsh', agent: { id: 'parent' }, callId: 'a3', arguments: JSON.stringify({ command: `Select-String -Path '${file}' -Pattern y` }) }, text('parent short'))
+  assert.ok(parent.content[0].text.includes('承接上次'), '父 agent 自己应收到')
+})
+
+test('重跑闭环可关（rerunClosure:false）', async (h4) => {
+  const file = 'E:\\work\\c.log'
+  const big = Array.from({ length: 1500 }, (_, i) => `n ${i} ` + 'e'.repeat(25)).join('\n')
+  await run(h4, { name: 'pwsh', callId: 'x1', arguments: JSON.stringify({ command: `Get-Content '${file}'` }) }, text(big))
+  const r = await run(h4, { name: 'pwsh', callId: 'x2', arguments: JSON.stringify({ command: `Select-String -Path '${file}' -Pattern z` }) }, text('short'))
+  assert.ok(!r.content[0].text.includes('承接上次'), '关闭后不应交接')
+})
+
+// ---------- 0.4.0：压缩摘要提示词替换（llm/stream） ----------
+
+const compactionOptions = () => ({
+  purpose: 'compaction',
+  provider: 'p',
+  model: 'm',
+  messages: [
+    { role: 'system', content: [{ type: 'text', text: 'you are an assistant' }] },
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'user', content: [{ type: 'text', text: 'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE.' }] },
+  ],
+})
+
+test('compactionPrompt=layered 时替换压缩指令，普通请求不动', async (h5) => {
+  const stream = lastHandlers['llm/stream']
+  assert.ok(stream, '应注册 llm/stream 监听')
+  let nextCount = 0
+  const next = () => { nextCount += 1; return 'stream' }
+  const options = compactionOptions()
+  assert.equal(await stream(options, next), 'stream')
+  assert.equal(nextCount, 1, '必须放行给下游')
+  const last = options.messages[options.messages.length - 1]
+  assert.ok(last.content[0].text.includes('FIRST tier the material'), '应换成分层指令')
+  assert.ok(last.content[0].text.includes('MUST-KEEP'), '应含 MUST-KEEP 档位')
+  assert.ok(last.content[0].text.includes('## Critical Context'), '应保留原有章节结构')
+  assert.equal(options.messages[0].content[0].text, 'you are an assistant', '前缀消息不能动（护住 KV 缓存）')
+
+  const normal = { purpose: 'chat', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] }
+  await stream(normal, next)
+  assert.equal(normal.messages[0].content[0].text, 'hello', '非压缩请求不应被改')
+})
+
+test('compactionPrompt=default 时压缩请求原样放行（默认不改变行为）', async (h) => {
+  const stream = lastHandlers['llm/stream']
+  assert.ok(stream, '钩子应注册（决定发生在请求时，便于热切换）')
+  const options = compactionOptions()
+  const before = options.messages[options.messages.length - 1].content[0].text
+  await stream(options, () => 'stream')
+  assert.equal(options.messages[options.messages.length - 1].content[0].text, before, '默认模式不应改指令')
+})
+
+test('compaction_prompt 工具是热开关：layered 后下一次压缩就用新指令', async (h6) => {
+  const tool = lastTools.compaction_prompt
+  assert.ok(tool, '应注册 compaction_prompt 工具')
+  const initial = await tool.execute({})
+  assert.ok(initial.includes('当前模式: default'), initial.slice(0, 160))
+  const set = await tool.execute({ mode: 'layered' })
+  assert.ok(set.includes('当前模式: layered'), set.slice(0, 160))
+  const options = compactionOptions()
+  await lastHandlers['llm/stream'](options, () => 'stream')
+  assert.ok(options.messages[options.messages.length - 1].content[0].text.includes('MUST-KEEP'), '切换后应使用分层指令')
+  const back = await tool.execute({ mode: 'default' })
+  assert.ok(back.includes('当前模式: default'), back.slice(0, 160))
+})
+
+test('压缩请求结构不符或对象冻结时失败开放', async (h5) => {
+  const stream = lastHandlers['llm/stream']
+  let nextCount = 0
+  const next = () => { nextCount += 1; return 'stream' }
+  const noMarker = { purpose: 'compaction', messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize this' }] }] }
+  await stream(noMarker, next)
+  assert.equal(noMarker.messages[0].content[0].text, 'summarize this', '无标记时不应改')
+  const frozen = Object.freeze(compactionOptions())
+  const res = await stream(frozen, next)
+  assert.equal(res, 'stream')
+  assert.equal(nextCount, 2, '冻结也要放行')
+})
+
 let passed = 0
 const failures = []
 for (const c of cases) {
@@ -293,8 +535,22 @@ for (const c of cases) {
       }
     : c.name === 'dryRun 不改内容但记账'
       ? { dryRun: true, manifest: path.join(tmp, 'manifest-dry.jsonl') }
-      : {})
+      : c.name.startsWith('salience=false')
+        ? { salience: false }
+        : c.name.startsWith('重跑闭环可关')
+          ? { rerunClosure: false }
+          : c.name.startsWith('compactionPrompt=layered')
+            ? { compactionPrompt: 'layered', manifest: path.join(tmp, 'cp-a', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-a', 'artifacts') }
+            : c.name.startsWith('压缩请求结构不符')
+              ? { compactionPrompt: 'layered', manifest: path.join(tmp, 'cp-b', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-b', 'artifacts') }
+              : c.name.startsWith('compaction_prompt 工具')
+                ? { manifest: path.join(tmp, 'cp-c', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-c', 'artifacts') }
+                : c.name.startsWith('compactionPrompt=default')
+                  ? { manifest: path.join(tmp, 'cp-d', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-d', 'artifacts') }
+                  : {})
   lastTool = ctxObj.tool
+  lastHandlers = ctxObj.handlers
+  lastTools = ctxObj.tools
   try {
     await c.fn(ctxObj.handler)
     passed += 1

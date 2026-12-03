@@ -21,11 +21,42 @@ dsh plugin add dsh-token-trim
 | 规则 | 适用对象 | 行为 |
 | --- | --- | --- |
 | **结构化摘要** | 来自 `cordis_inspect_*`、`plugin_manager`、`grep`、`skill`、`list_agents`、CUA 窗口转储的 JSON 形结果 | 保留结构（键、计数、id），把冗长的正文换成指针 |
-| **头尾截断** | 来自 `pwsh`、`job_output` 等的长文本 | 保留上限的前 72% 和后 28%，插入 artifact 指针 + 行数 |
+| **重点行保底** | 所有头尾截断 | 中间区按"信息价值"挑行（报错、失败用例、栈帧、非零退出码、`file:line`），日志密集时自动把预算让给重点行 |
+| **省略区索引** | 所有头尾截断 | 被丢掉的区间切成 ≤4 段，逐段给行号、命中数、代表行，并保证**覆盖全部省略区** |
+| **头尾截断** | 来自 `pwsh`、`job_output` 等的长文本 | 稀疏结果保留前 42% / 后 28% 的上下文，其余预算给重点行与索引 |
 | **重复差分** | `deltaTools` 里的任何工具 | 同一工具+参数再次运行且差异 < 全文 60% 时，只发差异 |
-| **未变化指针** | 同上 | 发送 `[unchanged · same as #N · artifact <id>]` |
+| **未变化指针** | 同上 | 发送 `[未变 · 与 #N 相同 · 共 M 行 · 首行 … · artifact <id>]`（自足，不依赖前文是否还在上下文里） |
+| **重跑闭环** | 同工具 + 同目标文件，15 分钟内再次调用 | 在新结果里交接一句"上次那条被截断，另有 N 行未进入上下文"——窄化重跑（`Select-String` / `-First` / `offset-limit`）最容易踩这个坑 |
 
 其余一律不动：`edit`、`write`、`todo`、子代理消息、图片、多块结果、推理内容，以及任何低于 `minChars`（默认 1200）的结果。
+
+### 为什么是"重点行 + 索引"（0.3.0）
+
+实测过一件事：给结果补一句"全文在 artifact xxx，用 guard_query 取回"**并不会**提高取回率（有提示 11.2% vs 无提示 11.1%）。真正决定模型行为的是两件事：
+
+- 结果**看起来像不像被裁过**（只丢头尾 2.6K 时它当成完整的）；
+- 重跑一次**是不是比取回更便宜**（`grep` 取回 0%、返工 55%）。
+
+所以 0.3.0 不再加提示，而是做三件事：
+
+1. **少丢**：中间区先按信息价值挑行。真实 artifact 上，关键信号（错误/失败用例/栈帧/退出码）的丢失率从 **68.6% 降到 38.6%**，至少丢一个信号的结果从 **211/311 降到 28/311**；可见文本长度基本不变（mean 0.91×，p95 1.17×）。
+2. **丢得可见**：省略区索引覆盖全部被丢弃的行，末尾再补一行"本结果不完整"横幅（模型的注意力在尾部）。
+3. **兜住重跑**：同目标 15 分钟内再次调用时主动交接上次截断了什么。
+
+取回本身也变便宜了：`guard_query(id)` 不给条件先返回结构索引，`section=N` 直接取某一段，`around=<行号>` 放大某处；只有"关键词检索"计入取回次数上限。每次取回都会往 manifest 写一行 `mode:"fetch"`，所以取回率是可度量的。
+
+### 压缩摘要提示词替换（0.4.0）
+
+压缩是省钱的主力，但它的摘要指令是写死在 `compaction-basic` 里的（8 段固定结构，不区分"必须逐字保留"和"可以概括"）。0.4.0 提供了替换这条指令的开关，**不改核心、不 fork 后端**：
+
+- 实现方式是 `llm/stream` waterfall：`compaction-basic` 把摘要指令作为**最后一条 user 消息**追加，整条请求带 `purpose: "compaction"`，而 `adapterStream(options, …)` 用的就是同一个 `options` 引用。所以在拦截器里就地换掉那条消息的文本，就等于换掉了摘要提示词。
+- 换上的指令先分档再写：`MUST-KEEP`（用户指令/决定/精确路径/命令/错误串/数值，逐字保留）→ `CONDENSE`（推理压成一行）→ `DROP`（重复输出、被取代的尝试）。原有 8 段 Markdown 结构保持不变，下游消费方不受影响。
+- 开关是**热的**：`compaction_prompt` 工具（`mode=layered|default`，不带参数读当前值），写到 `~/.dsh/token-trim/compaction-prompt.json`，下一次压缩就生效，不用重启。
+- 默认 `default`（原样放行）。任何结构不符（不是压缩请求、找不到指令消息、对象被冻结）都失败开放。
+
+```yaml
+    compactionPrompt: layered   # default | layered；运行期可用 compaction_prompt 工具热切换
+```
 
 ## 在作者机器上的实测
 
@@ -78,7 +109,7 @@ dsh plugin add dsh-token-trim
 
 1. **失败开放。** 任何异常、任何意外结构、任何非文本结果 → 原结果原样通过。一个 bug 不可能卡住工具。
 2. **只处理单个文本块。** 图片、结构化值、多块结果永不被改写。
-3. **原始内容总是先落盘**，写到 `~/.dsh/token-trim/artifacts/<sha16>.txt`，替换文本携带该 id。
+3. **原始内容总是先落盘**，写到 `~/.dsh/token-trim/artifacts/<sha16>.txt`，替换文本携带该 id；结构索引写在同级的 `maps/<sha16>.map.json`（`artifacts/` 只留 `.txt`）。
 4. **`guard_query`** 在原文内部读取，两种模式：
    - `pattern` —— 子串或 `/正则/`，带上下文行；
    - `fromLine` / `toLine` —— 精确行区间（1 起、含两端、≤400 行），所以续读一个被截断的结果只需一次精准取回，而不是整文件重读。
@@ -107,6 +138,13 @@ dsh plugin add dsh-token-trim
     minChars: 1200
     capsDefault: 6000   # 未在下面列出的任何工具
     maxFetches: 2
+    salience: true          # 重点行保底 + 省略区索引；false = 退回纯头尾截断
+    headRatio: 0.42         # 稀疏结果的头/尾预算（日志密集时会自动缩小）
+    tailRatio: 0.28
+    critRatio: 0.22         # 重点行预算
+    coverageMaxSeg: 4       # 省略区索引最多几段
+    rerunClosure: true      # 同目标重跑时交接"上次被截断"
+    rerunClosureWindowMs: 900000
     caps:
       pwsh: 2500
       cordis_inspect_query: 8000

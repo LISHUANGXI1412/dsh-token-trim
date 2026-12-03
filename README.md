@@ -26,12 +26,35 @@ Restart DSH. You get:
 | rule | applies to | behaviour |
 | --- | --- | --- |
 | **structural summary** | JSON-shaped results from `cordis_inspect_*`, `plugin_manager`, `grep`, `skill`, `list_agents`, CUA window dumps | keeps the shape (keys, counts, ids), replaces verbose bodies with pointers |
-| **head/tail cap** | long text from `pwsh`, `job_output`, … | keeps the first 72% and last 28% of the cap, inserts an artifact pointer + line count |
+| **salience keep** | every capped result | picks the middle-region lines that carry signal (errors, failing tests, stack frames, non-zero exit codes, `file:line`); log-heavy output automatically shifts budget to them |
+| **omitted-region index** | every capped result | the dropped ranges become ≤4 sections, each with line numbers, signal count and a representative line — and every dropped line is covered by some section |
+| **head/tail cap** | long text from `pwsh`, `job_output`, … | 42% head + 28% tail of the budget for sparse output; the rest goes to kept lines and the index |
 | **repeat delta** | any tool in `deltaTools` | if the same tool+args runs again and the diff is < 60% of the full text, send only the diff |
-| **unchanged pointer** | same as above | sends `[unchanged · same as #N · artifact <id>]` |
+| **unchanged pointer** | same as above | sends `[unchanged · same as #N · M lines · first line … · artifact <id>]` — self-sufficient, no longer depends on `#N` still being in context |
+| **rerun closure** | same tool + same target file within 15 min | the new result carries one line: "the previous result was truncated, another N lines never entered context" |
 
 Everything else is left alone: `edit`, `write`, `todo`, sub-agent messages, images, multi-block results,
 reasoning, and any result under `minChars` (default 1200).
+
+### Why keep-lines + index instead of more pointers (0.3.0)
+
+Measured: appending "full text is artifact xxx, fetch it with guard_query" **does not** raise the retrieval rate
+(11.2% with the hint vs 11.1% without). What drives behaviour is whether the result *looks* truncated, and whether
+re-running is cheaper than fetching (`grep`: 0% retrieval, 55% rework). So 0.3.0 drops fewer signals, makes the loss
+visible (index + a trailing banner), and hands off across reruns. On 311 real artifacts, lost critical signals went
+from **68.6% to 38.6%**, and results losing at least one signal from **211/311 to 28/311**, at roughly the same
+visible size (mean 0.91×, p95 1.17×). Retrieval got cheaper too: `guard_query(id)` alone returns the structure index,
+`section=N` reads one dropped section, `around=<line>` zooms; only keyword search counts against `maxFetches`, and
+every fetch is logged to the manifest as `mode:"fetch"`.
+
+### Compaction prompt replacement (0.4.0)
+
+Compaction is where the real savings are, but its summarization instruction is hard-coded in `compaction-basic` (a fixed 8-section template with no notion of "must keep verbatim" vs "may paraphrase"). 0.4.0 can replace that instruction without touching core and without forking the backend:
+
+- Mechanism: the `llm/stream` waterfall. `compaction-basic` appends the instruction as the **final user message** of a request tagged `purpose: "compaction"`, and `adapterStream(options, …)` receives that same `options` reference — so rewriting the message text in the interceptor rewrites the summarization prompt.
+- The replacement instruction tiers the material first: `MUST-KEEP` (user instructions, decisions, exact paths/commands/error strings/numbers — verbatim) → `CONDENSE` (reasoning, one bullet) → `DROP` (repeated output, superseded attempts). The 8-section Markdown structure is preserved.
+- The switch is hot: the `compaction_prompt` tool (`mode=layered|default`; no argument reads the current value) writes `~/.dsh/token-trim/compaction-prompt.json`; the next compaction uses it, no restart.
+- Default is `default` (pass-through). Any structure mismatch (not a compaction request, directive message not found, frozen options) fails open.
 
 ## Measured on the author's machine
 
@@ -139,6 +162,13 @@ Patch row `token-trim` in the DSH profile:
     minChars: 1200
     capsDefault: 6000   # any tool not listed below
     maxFetches: 2
+    salience: true          # keep-lines + omitted-region index; false = plain head/tail
+    headRatio: 0.42
+    tailRatio: 0.28
+    critRatio: 0.22         # budget for kept signal lines
+    coverageMaxSeg: 4       # max sections in the omitted-region index
+    rerunClosure: true      # hand off "previous result was truncated" on same-target reruns
+    rerunClosureWindowMs: 900000
     caps:
       pwsh: 2500
       cordis_inspect_query: 8000
