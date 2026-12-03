@@ -499,6 +499,10 @@ test('compactionPrompt=default 时压缩请求原样放行（默认不改变行�
 test('compaction_prompt 工具是热开关：layered 后下一次压缩就用新指令', async (h6) => {
   const tool = lastTools.compaction_prompt
   assert.ok(tool, '应注册 compaction_prompt 工具')
+  // 宿主校验：工具必须声明 output { schema, render }，否则 apply 抛错、插件整只 failed
+  assert.equal(typeof tool.output?.schema, 'object', 'compaction_prompt 必须声明 output.schema')
+  assert.equal(typeof tool.output?.render, 'function', 'compaction_prompt 必须声明 output.render')
+  assert.equal(typeof lastTools.guard_query.output?.render, 'function', 'guard_query 也应有 output.render')
   const initial = await tool.execute({})
   assert.ok(initial.includes('当前模式: default'), initial.slice(0, 160))
   const set = await tool.execute({ mode: 'layered' })

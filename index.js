@@ -375,6 +375,9 @@ export function apply(ctx, config = {}) {
     logInit('compaction prompt hook FAILED: ' + (error && (error.stack || error.message || String(error))))
   }
 
+  // 工具注册必须自带 output 声明（宿主会校验），否则 apply 抛错、整个插件 failed。
+  // 这里再包一层 try/catch：一个附属工具写错不该把压缩主路径带下水。
+  try {
   ctx.tools.register({
     name: 'compaction_prompt',
     description:
@@ -389,6 +392,9 @@ export function apply(ctx, config = {}) {
       },
       additionalProperties: false,
     },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    timeoutMs: 5000,
+    isConcurrencySafe: () => true,
     async execute(args) {
       const current = readPromptMode()
       if (args?.mode === 'layered' || args?.mode === 'default') {
@@ -408,6 +414,9 @@ export function apply(ctx, config = {}) {
       ].join('\n')
     },
   })
+  } catch (error) {
+    logInit('compaction_prompt tool FAILED: ' + (error && (error.stack || error.message || String(error))))
+  }
 
   if (typeof ctx.plugin === 'function') {
     import('./lib/remote.mjs')
