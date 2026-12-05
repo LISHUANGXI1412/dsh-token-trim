@@ -527,6 +527,34 @@ test('压缩请求结构不符或对象冻结时失败开放', async (h5) => {
   assert.equal(nextCount, 2, '冻结也要放行')
 })
 
+test('压缩改写会在 init.log 留痕（压缩次数能对上改写次数）', async (h7) => {
+  const stream = lastHandlers['llm/stream']
+  assert.ok(stream, '应注册 llm/stream')
+  const options = compactionOptions()
+  await stream(options, () => 'stream')
+  const logFile = path.join(tmp, 'cp-e', 'init.log')
+  assert.ok(fs.existsSync(logFile), '应有 init.log')
+  const log = fs.readFileSync(logFile, 'utf8')
+  assert.ok(log.includes('compaction instruction rewritten (layered)'), '改写应留一行日志: ' + log.slice(-300))
+  // default 模式不该留痕
+  const before = log.length
+  const opts2 = compactionOptions()
+  opts2.purpose = 'chat'
+  await stream(opts2, () => 'stream')
+  assert.equal(fs.readFileSync(logFile, 'utf8').length, before, '非压缩请求不应写日志')
+})
+
+test('可见长度硬上限：密集日志不再超出 cap 的 1.1 倍', async (h) => {
+  const ls = []
+  for (let i = 1; i <= 1500; i += 1) ls.push(`ERROR at src/file${i % 7}.ts:${i} — ` + 'x'.repeat(100))
+  const r = await run(h, { name: 'pwsh', callId: 'ovf1', arguments: '{"command":"t"}' }, text(ls.join('\n')))
+  const out = r.content[0].text
+  const cap = 2500
+  assert.ok(out.length <= Math.floor(cap * 1.1), `超出硬上限: ${out.length} > ${Math.floor(cap * 1.1)}`)
+  assert.ok(out.includes('[省略区索引'), '索引不能被挤掉')
+  assert.ok(out.includes('guard_query'), '取回指引不能被挤掉')
+})
+
 let passed = 0
 const failures = []
 for (const c of cases) {
@@ -551,7 +579,9 @@ for (const c of cases) {
                 ? { manifest: path.join(tmp, 'cp-c', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-c', 'artifacts') }
                 : c.name.startsWith('compactionPrompt=default')
                   ? { manifest: path.join(tmp, 'cp-d', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-d', 'artifacts') }
-                  : {})
+                  : c.name.startsWith('压缩改写会在 init.log 留痕')
+                    ? { compactionPrompt: 'layered', manifest: path.join(tmp, 'cp-e', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-e', 'artifacts') }
+                    : {})
   lastTool = ctxObj.tool
   lastHandlers = ctxObj.handlers
   lastTools = ctxObj.tools

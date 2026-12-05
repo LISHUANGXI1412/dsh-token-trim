@@ -53,6 +53,19 @@ dsh plugin add dsh-token-trim
 - 换上的指令先分档再写：`MUST-KEEP`（用户指令/决定/精确路径/命令/错误串/数值，逐字保留）→ `CONDENSE`（推理压成一行）→ `DROP`（重复输出、被取代的尝试）。原有 8 段 Markdown 结构保持不变，下游消费方不受影响。
 - 开关是**热的**：`compaction_prompt` 工具（`mode=layered|default`，不带参数读当前值），写到 `~/.dsh/token-trim/compaction-prompt.json`，下一次压缩就生效，不用重启。
 - 默认 `default`（原样放行）。任何结构不符（不是压缩请求、找不到指令消息、对象被冻结）都失败开放。
+- 每次真正改写都会往 `~/.dsh/token-trim/init.log` 写一行 `compaction instruction rewritten (layered) …`，所以"压缩了几次 / 改写了几次"能直接对上号，不用靠摘要风格猜。
+
+### 单条体积硬上限（0.4.1）
+
+`cap` 原来是软上限：重点行 + 索引 + 横幅叠加后实测 p99 到 **1.22×**。0.4.1 给变换加了二分收缩，最终可见长度上限为 `cap × maxOverflow`（默认 **1.1**）：
+
+- 真实 1040 条 artifact 回放：可见/cap **p99 1.18 → 1.10，超 1.1× 的条数 75 → 0**；
+- 代价是密集日志能留的重点行变少：信号丢失（同模板去重口径）**38.7% → 46.2%**。仍显著好于纯头尾的 68.1%。
+- 索引和取回指引不参与收缩——宁可少留上下文，也不能把"能不能取回去"这条路挤掉。
+
+```yaml
+    maxOverflow: 1.1   # 硬上限倍率；调小更省但保留更少
+```
 
 ```yaml
     compactionPrompt: layered   # default | layered；运行期可用 compaction_prompt 工具热切换

@@ -55,6 +55,19 @@ Compaction is where the real savings are, but its summarization instruction is h
 - The replacement instruction tiers the material first: `MUST-KEEP` (user instructions, decisions, exact paths/commands/error strings/numbers — verbatim) → `CONDENSE` (reasoning, one bullet) → `DROP` (repeated output, superseded attempts). The 8-section Markdown structure is preserved.
 - The switch is hot: the `compaction_prompt` tool (`mode=layered|default`; no argument reads the current value) writes `~/.dsh/token-trim/compaction-prompt.json`; the next compaction uses it, no restart.
 - Default is `default` (pass-through). Any structure mismatch (not a compaction request, directive message not found, frozen options) fails open.
+- Every real rewrite appends `compaction instruction rewritten (layered) …` to `~/.dsh/token-trim/init.log`, so compaction count and rewrite count can be matched directly.
+
+### Hard size ceiling (0.4.1)
+
+`cap` used to be soft: critical lines + index + banner pushed the p99 to **1.22×**. The transform now bisects its budget so the visible text never exceeds `cap × maxOverflow` (default **1.1**):
+
+- Replay over 1040 real artifacts: visible/cap p99 **1.18 → 1.10**, entries above 1.1× **75 → 0**;
+- Cost: fewer critical lines survive in dense logs — signal loss (template-deduped) **38.7% → 46.2%**, still far below the 68.1% of plain head/tail.
+- The index and retrieval hint are exempt from the shrink: better to keep less context than to cut the only path back to the full text.
+
+```yaml
+    maxOverflow: 1.1   # hard ceiling multiplier; smaller = leaner but keeps less
+```
 
 ## Measured on the author's machine
 

@@ -92,6 +92,9 @@ const DEFAULTS = {
   critRatio: 0.22,
   salienceMaxLines: 14,
   coverageMaxSeg: 4,
+  // 截断结果的硬上限倍率：p99 实测 1.22× 会让 cap 变成软上限，1.1 是"能塞下索引"和
+  // "不放大单条体积"的折中；越小越省，但密集日志能留下的重点行越少。
+  maxOverflow: 1.1,
   // 同一目标 15 分钟内再次被调用时，主动交代"上次那条被截断过、这次不覆盖它"
   rerunClosure: true,
   rerunClosureWindowMs: 15 * 60 * 1000,
@@ -365,7 +368,11 @@ export function apply(ctx, config = {}) {
     ctx.on('llm/stream', (options, next) => {
       try {
         if (options && options.purpose === 'compaction' && readPromptMode() === 'layered') {
-          CP.rewriteCompactionInstruction(options)
+          if (CP.rewriteCompactionInstruction(options)) {
+            // 每次真正改写都留痕：这样"压缩次数 vs 改写次数"能对上号，
+            // 不必再根据摘要风格去猜 hook 有没有生效。
+            logInit(`compaction instruction rewritten (layered) session=${options.sessionId ?? '?'} messages=${Array.isArray(options.messages) ? options.messages.length : '?'}`)
+          }
         }
       } catch {}
       return next()
@@ -497,13 +504,17 @@ export function apply(ctx, config = {}) {
         }
       }
       if (kind === 'base' && handlesCap) {
-        const cap = T.capHeadTail(original, capLimit, id, {
+        // 尾部还要拼横幅，先把它的长度从预算里扣掉，否则变换按 cap 收紧到 1.1×
+        // 之后再加横幅，最终又会冒出去（实测 p99 1.22× 主要就是这么来的）。
+        const bannerReserve = tailBanner('capped', id).length + 1
+        const cap = T.capHeadTail(original, Math.max(200, capLimit - bannerReserve), id, {
           salience: cfg.salience !== false,
           headRatio: cfg.headRatio,
           tailRatio: cfg.tailRatio,
           critRatio: cfg.critRatio,
           maxLines: cfg.salienceMaxLines,
           maxSeg: cfg.coverageMaxSeg,
+          maxOverflow: cfg.maxOverflow,
         })
         if (cap.capped) { base = cap.text; kind = 'capped'; capMap = cap.map ?? null }
       }
