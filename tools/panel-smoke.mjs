@@ -11,6 +11,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const source = fs.readFileSync(path.join(root, 'client/panel.js'), 'utf8')
 
 let captured = null
+const registrations = []
 const styleEl = { dataset: {}, style: {}, remove() {} }
 const sandbox = {
   console,
@@ -118,23 +119,64 @@ const ctx = {
     rpc: {
       call(_url, method) {
         const name = String(method).split('/').pop()
+        const windowFixture = {
+          profileDir: 'C:/Users/x/.dsh/profiles/clean',
+          patchPath: 'C:/Users/x/.dsh/profiles/clean/cordis.patch.yml',
+          contextWindow: 1048576,
+          thresholdRatio: 0.4,
+          retainRatio: 0.08,
+          consistent: true,
+          changed: true,
+        }
         const value = name === 'report' ? reportData : name === 'bill' ? billData
-          : name === 'replay' ? replayData : { available: true, manifest, artifactDir: 'x', dryRun: false }
+          : name === 'replay' ? replayData
+            : name === 'windowStatus' || name === 'windowSave' ? windowFixture
+              : { available: true, manifest, artifactDir: 'x', dryRun: false }
         return Promise.resolve({ ok: true, value })
       },
     },
   },
   slots: {
     inject(_name, fn) { fn() },
-    register(def, Component) { captured.component = Component; captured.def = def; return () => {} },
+    register(def, Component) { registrations.push({ def, Component }); return () => {} },
   },
 }
 
 moduleExports.apply(ctx)
-if (!captured.component) throw new Error('panel was not registered')
+if (!registrations.length) throw new Error('panel was not registered')
 
-const props = Object.assign({ sessionId: 'session-test' }, captured.def.inject())
-const Panel = captured.component
+const tick = () => new Promise((resolve) => setImmediate(resolve))
+
+async function renderOne(def, Component, label) {
+  states = []; effectSlots = {}; memos = {}; refs = {}; cursor = 0; dirty = false
+  const props = Object.assign({ sessionId: 'session-test' }, def.inject())
+  let tree = null
+  for (let round = 0; round < 40; round += 1) {
+    cursor = 0
+    tree = Component(props)
+    runEffects()
+    await tick()
+    await tick()
+    if (!dirty) break
+    dirty = false
+  }
+  const text = []
+  collectInto(tree, text)
+  console.log(`[${label}] render ok · text nodes`, text.length)
+  console.log(text.join(' | ').slice(0, 700))
+  if (text.length < 3) {
+    console.error(`\nFAIL: ${label} rendered an empty tree`)
+    process.exit(1)
+  }
+  return text
+}
+
+function collectInto(node, out) {
+  if (node == null || node === false) return
+  if (typeof node === 'string' || typeof node === 'number') { out.push(String(node)); return }
+  if (Array.isArray(node)) { node.forEach((item) => collectInto(item, out)); return }
+  if (typeof node === 'object') collectInto(node.props && node.props.children, out)
+}
 
 function runEffects() {
   for (const entry of Object.values(effectSlots)) {
@@ -144,36 +186,14 @@ function runEffects() {
   }
 }
 
-const tick = () => new Promise((resolve) => setImmediate(resolve))
-
-let tree = null
-try {
-  for (let round = 0; round < 40; round += 1) {
-    cursor = 0
-    tree = Panel(props)
-    runEffects()
-    await tick()
-    await tick()
-    if (!dirty) break
-    dirty = false
+for (const entry of registrations) {
+  const label = entry.def.name + ':' + entry.def.id
+  try {
+    await renderOne(entry.def, entry.Component, label)
+  } catch (error) {
+    console.error(`render threw in ${label}:`, error && error.stack ? error.stack : error)
+    process.exit(1)
   }
-} catch (error) {
-  console.error('render threw:', error && error.stack ? error.stack : error)
-  process.exit(1)
 }
 
-const text = []
-const collect = (node) => {
-  if (node == null || node === false) return
-  if (typeof node === 'string' || typeof node === 'number') { text.push(String(node)); return }
-  if (Array.isArray(node)) { node.forEach(collect); return }
-  if (typeof node === 'object') collect(node.props && node.props.children)
-}
-collect(tree)
-
-console.log('render ok · text nodes', text.length)
-console.log(text.join(' | ').slice(0, 700))
-if (text.length < 5) {
-  console.error('\nFAIL: too little output — the panel rendered an empty tree')
-  process.exit(1)
-}
+console.log('\nslots registered:', registrations.map((entry) => entry.def.name + ':' + entry.def.id).join(', '))

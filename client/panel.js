@@ -113,6 +113,37 @@ window.__ModuleLoader__.load({
       clear: '取消',
     }
 
+    // 上下文窗口（compaction 阈值）：原先由 dsh-context-kit 提供，现在并入本插件。
+    // 用 Object.assign 追加，避免改动已有 i18n 条目。
+    Object.assign(EN, {
+      winTitle: 'Context window',
+      winHint: 'Compaction thresholds live in the profile patch. Saving rewrites them; restart DSH to apply.',
+      winThreshold: 'Compact at',
+      winRetain: 'Keep verbatim',
+      winSave: 'Save',
+      winSaved: 'Saved. Restart DSH to apply.',
+      winTrigger: 'triggers at',
+      winKeep: 'keeps',
+      winOfWindow: 'of window',
+      winLoading: 'Loading…',
+      winUnavailable: 'Not available',
+      winShadowed: 'context-kit also active',
+    })
+    Object.assign(ZH, {
+      winTitle: '上下文窗口',
+      winHint: '阈值写在 profile 补丁里；保存即改文件，重启 DSH 后生效。',
+      winThreshold: '压缩触发',
+      winRetain: '逐字保留',
+      winSave: '保存',
+      winSaved: '已保存，重启 DSH 后生效。',
+      winTrigger: '触发于',
+      winKeep: '保留',
+      winOfWindow: '占窗口',
+      winLoading: '读取中…',
+      winUnavailable: '不可用',
+      winShadowed: 'context-kit 也在运行',
+    })
+
     const CSS = [
       '.tg_view { display: flex; flex-direction: column; gap: 12px; padding: 18px 22px 40px; max-width: 920px; box-sizing: border-box; }',
       '.tg_head h2 { margin: 0 0 4px; font-size: 16px; }',
@@ -129,6 +160,8 @@ window.__ModuleLoader__.load({
       '.tg_seg button.on { background: rgba(37,99,235,.18); font-weight: 600; }',
       '.tg_btn { border: 1px solid rgba(127,127,127,.35); background: transparent; color: inherit; border-radius: 8px; padding: 4px 10px; cursor: pointer; font-size: 12px; }',
       '.tg_btn:disabled { opacity: .5; cursor: default; }',
+      '.tg_slider { flex: 1; min-width: 180px; accent-color: rgba(37,99,235,.9); }',
+      '.tg_lab { min-width: 88px; font-size: 12px; opacity: .85; }',
       '.tg_big { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }',
       '.tg_meta { font-size: 11px; opacity: .65; }',
       '.tg_note { font-size: 11px; opacity: .55; line-height: 1.5; }',
@@ -208,6 +241,11 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function fmtK(value) {
+      const n = Number(value) || 0
+      return n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'K' : String(n)
+    }
+
     function makeApi(ctx) {
       function call(method, args) {
         return ctx.connection.rpc.call('/api', 'tokenTrim/' + method, { args: args || {} }, undefined).then(function (response) {
@@ -223,6 +261,8 @@ window.__ModuleLoader__.load({
         status: () => call('status', {}),
         bill: () => call('bill', {}),
         replay: () => call('replay', {}),
+        windowStatus: () => call('windowStatus', {}),
+        windowSave: (input) => call('windowSave', input || {}),
       }
     }
 
@@ -274,6 +314,76 @@ window.__ModuleLoader__.load({
           onClick: function () { props.onChange(opt.value) },
         }, opt.label),
       ))
+    }
+
+    // 上下文窗口卡片：自读自写，Savings 视图与 Settings 两处共用。
+    function WindowCard(props) {
+      const t = props.t
+      const api = props.api
+      const [win, setWin] = React.useState(null)
+      const [winT, setWinT] = React.useState(0.5)
+      const [winR, setWinR] = React.useState(0.16)
+      const [winBusy, setWinBusy] = React.useState(false)
+      const [winMsg, setWinMsg] = React.useState('')
+
+      React.useEffect(function () {
+        api.windowStatus()
+          .then(function (value) {
+            setWin(value || {})
+            if (Number.isFinite(value && value.thresholdRatio)) setWinT(value.thresholdRatio)
+            if (Number.isFinite(value && value.retainRatio)) setWinR(value.retainRatio)
+          })
+          .catch(function () { setWin({ unavailable: true }) })
+      }, [api])
+
+      if (!win || win.unavailable) return null
+
+      const cw = Number(win.contextWindow) || 1048576
+      const trig = Math.max(0, Math.min(Math.floor(cw * winT), cw - 256000 - 65536))
+      const save = function () {
+        setWinBusy(true)
+        setWinMsg('')
+        return api.windowSave({ thresholdRatio: Number(winT), retainRatio: Number(winR) })
+          .then(function (value) { setWin(value || {}); setWinMsg(t('winSaved')) })
+          .catch(function (cause) { setWinMsg(String(cause && cause.message ? cause.message : cause)) })
+          .then(function () { setWinBusy(false) })
+      }
+
+      return h('div', { className: 'tg_card' },
+        h('div', { className: 'tg_cardhead' },
+          h('strong', null, t('winTitle')),
+          win.profileDir ? h('span', { className: 'tg_meta' }, win.profileDir) : null,
+          win.consistent === false ? h('span', { className: 'tg_chip warn' }, 'mixed') : null,
+          win.shadowed ? h('span', { className: 'tg_chip warn' }, t('winShadowed')) : null),
+        h('div', { className: 'tg_row' },
+          h('span', { className: 'tg_lab' }, t('winThreshold')),
+          h('input', {
+            className: 'tg_slider', type: 'range', min: 0.2, max: 0.85, step: 0.01, value: winT,
+            onChange: function (event) { setWinT(Number(event.target.value)) },
+          }),
+          h('span', { className: 'tg_meta' }, Math.round(winT * 100) + '% · ' + t('winTrigger') + ' ' + fmtK(trig))),
+        h('div', { className: 'tg_row' },
+          h('span', { className: 'tg_lab' }, t('winRetain')),
+          h('input', {
+            className: 'tg_slider', type: 'range', min: 0.02, max: Math.max(0.03, winT - 0.02), step: 0.01, value: winR,
+            onChange: function (event) { setWinR(Number(event.target.value)) },
+          }),
+          h('span', { className: 'tg_meta' }, Math.round(winR * 100) + '% · ' + t('winKeep') + ' ' + fmtK(Math.floor(cw * winR)))),
+        h('div', { className: 'tg_row' },
+          h('button', { className: 'tg_btn', type: 'button', disabled: winBusy || Boolean(win.shadowed), onClick: save },
+            winBusy ? t('busy') : t('winSave')),
+          h('span', { className: 'tg_meta' }, winMsg || t('winHint'))))
+    }
+
+    // Settings 里的独立小节（原先属于 dsh-context-kit 的 settings.section）。
+    // 直接调用 WindowCard 而不是 h(WindowCard) 是为了让 panel-smoke 的迷你渲染器
+    // 也能真正执行它的 hooks（它不递归挂载子组件）。
+    function WindowPanel(props) {
+      return h('div', { className: 'tg_view' },
+        h('div', { className: 'tg_head' },
+          h('h2', null, props.t('winTitle')),
+          h('p', null, props.t('winHint'))),
+        WindowCard({ t: props.t, api: props.api }))
     }
 
     function Panel(props) {
@@ -377,6 +487,9 @@ window.__ModuleLoader__.load({
       if (error) rows.push(h('div', { className: 'tg_err' }, t('error') + ': ' + error))
       if (status && status.dryRun) rows.push(h('div', { className: 'tg_warn' }, t('dry')))
       if (data && !data.available) rows.push(meta(t('none')))
+
+      // 上下文窗口（阈值）卡片：与 Settings 里那块同一组件、同一数据源。
+      rows.push(h(WindowCard, { key: 'window', t: t, api: api }))
 
       if (model) {
         const rt = replay && replay.totals ? replay.totals : null
@@ -533,6 +646,17 @@ window.__ModuleLoader__.load({
             label: function () { return t('label', 'Savings') },
             inject: function () { return { api: api, t: t } },
           }, Panel)
+        })
+
+        // 上下文窗口：Settings → 一个独立小节（context-kit 停用后仍可用）
+        ctx.slots.inject('settings.section', function () {
+          return ctx.slots.register({
+            name: 'settings.section',
+            id: 'token-trim-window',
+            order: 46,
+            label: function () { return t('winTitle', 'Context window') },
+            inject: function () { return { api: api, t: t } },
+          }, WindowPanel)
         })
       },
     }

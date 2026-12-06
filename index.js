@@ -434,6 +434,7 @@ export function apply(ctx, config = {}) {
           artifactDir: cfg.artifactDir,
           dryRun: cfg.dryRun,
           caps: cfg.caps,
+          profileDir: cfg.profileDir,
         })
         logInit('remote service registered (tokenTrim)')
       })

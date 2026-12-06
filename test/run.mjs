@@ -555,6 +555,71 @@ test('可见长度硬上限：密集日志不再超出 cap 的 1.1 倍', async (
   assert.ok(out.includes('guard_query'), '取回指引不能被挤掉')
 })
 
+// ---------- 上下文窗口（compaction 阈值）----------
+
+const winMod = require('../lib/window.cjs')
+
+test('上下文窗口：只改 compaction-basic 块内的阈值，其它字节不动', async () => {
+  const patch = [
+    '# profile',
+    '- id: something-else',
+    '  config:',
+    '    thresholdRatio: 0.9',
+    '    retainRatio: 0.5',
+    '- id: preset-cordis',
+    '  config:',
+    '    plugins:',
+    '      - id: compaction-basic',
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    '        config:',
+    '          thresholdRatio: 0.4',
+    '          retainRatio: 0.08',
+    '      - id: other',
+    '        thresholdRatio: 0.7',
+    '- id: preset-standard',
+    '  config:',
+    '    plugins:',
+    '      - id: compaction-basic',
+    '        config:',
+    '          thresholdRatio: 0.4',
+    '          retainRatio: 0.08',
+  ].join('\n')
+  const before = winMod.readKnobs(patch)
+  assert.equal(before.blocks, 2, '应识别两个 compaction-basic 块')
+  assert.equal(before.thresholdRatio, 0.4)
+  assert.equal(before.consistent, true)
+  const out = winMod.writeKnobs(patch, { thresholdRatio: 0.55, retainRatio: 0.1 })
+  assert.equal(out.replaced, 4, '两份块各两个键')
+  assert.equal(out.touchedBlocks, 2)
+  const after = winMod.readKnobs(out.text)
+  assert.equal(after.thresholdRatio, 0.55)
+  assert.equal(after.retainRatio, 0.1)
+  assert.ok(out.text.includes('    thresholdRatio: 0.9'), '块外阈值不能被改')
+  assert.ok(out.text.includes('        thresholdRatio: 0.7'), '别的插件行不能被改')
+  assert.ok(out.text.startsWith('# profile'), '头部注释保留')
+})
+
+test('上下文窗口：triggersFor 与 compaction-basic 的预算算法一致', async () => {
+  const t1 = winMod.triggersFor({ contextWindow: 1000000, maxOutputTokens: 256000, headroomTokens: 64000, thresholdRatio: 0.5, retainRatio: 0.1 })
+  assert.equal(t1.triggerTokens, 500000)
+  assert.equal(t1.retainTokens, 100000)
+  const t2 = winMod.triggersFor({ contextWindow: 1000000, maxOutputTokens: 256000, headroomTokens: 64000, thresholdRatio: 0.9, retainRatio: 0.1 })
+  assert.equal(t2.triggerTokens, 680000, '超过预算时以预算为准')
+})
+
+test('上下文窗口：saveKnobs 原子写回并保留 .bak', async () => {
+  const dir = path.join(tmp, 'profile-win')
+  fs.mkdirSync(dir, { recursive: true })
+  const patchPath = path.join(dir, 'cordis.patch.yml')
+  fs.writeFileSync(patchPath, ['- id: compaction-basic', '  config:', '    thresholdRatio: 0.4', '    retainRatio: 0.08'].join('\n'), 'utf8')
+  const result = winMod.saveKnobs(dir, { thresholdRatio: 0.3, retainRatio: 0.06 })
+  assert.equal(result.changed, true)
+  assert.ok(fs.existsSync(patchPath + '.bak'), '应保留备份')
+  const text = fs.readFileSync(patchPath, 'utf8')
+  assert.ok(text.includes('thresholdRatio: 0.3') && text.includes('retainRatio: 0.06'), text)
+  assert.equal(fs.readdirSync(dir).filter((f) => f.includes('.tmp-')).length, 0, '不应残留临时文件')
+})
+
 let passed = 0
 const failures = []
 for (const c of cases) {

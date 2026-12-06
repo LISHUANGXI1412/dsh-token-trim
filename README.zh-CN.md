@@ -71,6 +71,21 @@ dsh plugin add dsh-token-trim
     compactionPrompt: layered   # default | layered；运行期可用 compaction_prompt 工具热切换
 ```
 
+### 上下文窗口调节（0.5.0）
+
+原先压缩阈值（`thresholdRatio` / `retainRatio`）的设置块属于 `dsh-context-kit`；本插件现在自带同样的一块，**不依赖 context-kit**：
+
+- 入口两处：对话上方的 **Savings 视图**里一张卡片，以及 **Settings → 上下文窗口**（`settings.section`，order 46）。
+- 读的是 profile 的 `cordis.patch.yml` 里 `compaction-basic` 的配置；一个 profile 里可能有多个 preset 块（cordis / standard），写入时**按 compaction-basic 行分块**替换，块外的同名键一个字都不动。
+- 写盘是原子的（临时文件 + rename），覆盖前留一份 `.bak`；**重启 DSH 后生效**。
+- 两条滑杆实时换算触发点与保留量：`触发 = min(窗口 × 阈值, 窗口 − 最大输出 − headroom)`，`保留 = 窗口 × 保留比`。
+- 如果 `dsh-context-kit` 同时在跑，卡片会标记 `context-kit 也在运行` 并禁用保存，避免两处打架。
+
+```yaml
+    # 可选：显式指定 profile（默认按 DSH_PROFILE_DIR / 启动参数 / 模块路径自动识别）
+    profileDir: C:\Users\<you>\.dsh\profiles\clean
+```
+
 ## 在作者机器上的实测
 
 19 天真实会话，279 次改写，不是跑分脚本：

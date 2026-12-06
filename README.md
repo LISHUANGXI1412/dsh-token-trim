@@ -69,6 +69,16 @@ Compaction is where the real savings are, but its summarization instruction is h
     maxOverflow: 1.1   # hard ceiling multiplier; smaller = leaner but keeps less
 ```
 
+### Context-window tuning (0.5.0)
+
+The compaction knobs (`thresholdRatio` / `retainRatio`) used to belong to `dsh-context-kit`; this plugin now ships its own section and does **not** depend on context-kit:
+
+- Two entry points: a card in the **Savings view**, and **Settings → Context window** (`settings.section`, order 46).
+- It reads the `compaction-basic` config in the profile's `cordis.patch.yml`; a profile may hold several preset blocks (cordis / standard), so writes are scoped to the `compaction-basic` block — same-named keys elsewhere are left byte-for-byte untouched.
+- Writes are atomic (temp file + rename) with a `.bak` copy; **restart DSH to apply**.
+- Two sliders live-compute the trigger and retention: `trigger = min(window × ratio, window − maxOutput − headroom)`, `retain = window × retainRatio`.
+- If `dsh-context-kit` is also running, the card is marked `context-kit also active` and saving is disabled to avoid fighting over the same keys.
+
 ## Measured on the author's machine
 
 19 days of real sessions, 279 rewrites, not a benchmark script:
