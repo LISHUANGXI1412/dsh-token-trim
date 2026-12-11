@@ -17,6 +17,7 @@ const require = createRequire(import.meta.url)
 const T = require('./lib/transforms.cjs')
 const CP = require('./lib/compaction-prompt.cjs')
 const { queryArtifact, fullArtifact, resolveId } = require('./lib/query.cjs')
+const CG = require('./lib/session-gate.cjs')
 
 // 数据目录：0.1.0 从早期的 token-guard 目录迁移一次（保留已累积的 manifest 与 artifact）。
 const DATA_DIR = path.join(homedir(), '.dsh', 'token-trim')
@@ -105,6 +106,10 @@ const DEFAULTS = {
   // 依据：一次取回 = 一步 = 约 44 万 token 的上下文重发，取回 3 次以上净值转负。
   maxFetches: 2,
   fullReturnChars: 12000,
+  // 按会话的压缩阈值：开启后，某个会话在 ~/.dsh/token-trim/sessions.json 里
+  // 设了 ratio，就在 pre-step 用它自己的触发点提前压缩（不影响其它会话）。
+  sessionThresholds: true,
+  sessionCooldownMs: 60000,
   artifactDir: path.join(BASE, 'artifacts'),
   manifest: path.join(BASE, 'manifest.jsonl'),
 }
@@ -187,6 +192,29 @@ export function apply(ctx, config = {}) {
   const state = new Map()
   const order = []
   const fetchCounts = new Map()
+
+  // 按会话的压缩阈值：本会话若设了 ratio，就在 pre-step 里用自己的触发点提前压一次。
+  // 原生 compaction-basic 只支持按模型覆盖，没有会话级开关；这里沿用它的 compactRegion。
+  let gate = null
+  const gateServices = {}
+  try {
+    gate = CG.createSessionGate(ctx, {
+      enabled: cfg.sessionThresholds !== false,
+      cooldownMs: Number(cfg.sessionCooldownMs) > 0 ? Number(cfg.sessionCooldownMs) : 60000,
+      profileDir: cfg.profileDir,
+      services: gateServices,
+      log: (message) => {
+        try {
+          logInit(message)
+        } catch {}
+      },
+    })
+    try {
+      ctx.tokenTrimGate = gate
+    } catch {}
+  } catch {
+    gate = null
+  }
   // 「重跑闭环」：同一目标上一次的结果被截断时，下一次同目标调用要主动交接一句，
   // 否则模型会以为新结果就是全部——窄化重跑（Select-String / -First / offset）尤其危险：
   // 它的参数是从"看得见的头尾"推出来的，被丢掉的中间区永远搜不到。
@@ -425,6 +453,105 @@ export function apply(ctx, config = {}) {
     logInit('compaction_prompt tool FAILED: ' + (error && (error.stack || error.message || String(error))))
   }
 
+  // 会话级阈值工具：列出/设置/清除某个会话自己的压缩触发点。
+  if (gate) {
+    try {
+      ctx.tools.register({
+        name: 'token_trim_sessions',
+        description:
+          'List or change the per-session compaction trigger. Each session can compact earlier than the profile-wide threshold: ' +
+          'set ratio 0.2–0.85 for a session id, or ratio=0 / clear=true to fall back to the global value. ' +
+          'The gate compacts once when that session crosses its own trigger, then waits for the cooldown. ' +
+          'Takes effect on the next step, no restart. Call with no arguments to list sessions.',
+        parameters: {
+          type: 'object',
+          properties: {
+            sessionId: { type: 'string', description: 'Target session id (see the list output).' },
+            ratio: { type: 'number', description: 'Trigger ratio 0.2–0.85; 0 clears the override.' },
+            clear: { type: 'boolean', description: 'Clear the override for sessionId.' },
+          },
+          additionalProperties: false,
+        },
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+        timeoutMs: 10000,
+        isConcurrencySafe: () => true,
+        async execute(args) {
+          const sid = typeof args?.sessionId === 'string' ? args.sessionId.trim() : ''
+          if (sid && (args?.clear === true || Number(args?.ratio) === 0)) {
+            const info = gate.clear(sid)
+            return `[token_trim_sessions] 已清除 ${sid} 的覆盖，回到全局阈值 ratio=${info.globalRatio}`
+          }
+          if (sid && args?.ratio !== undefined) {
+            const info = gate.set(sid, Number(args.ratio))
+            const lines = [
+              `[token_trim_sessions] 已设置 ${sid}${info.shortTitle ? `（${info.shortTitle}）` : ''}`,
+              `  ratio=${info.ratio}（全局 ${info.globalRatio}）`,
+              `  触发点 ${info.triggerTokens.toLocaleString()} tokens，压缩后保留约 ${info.retainTokens.toLocaleString()} tokens`,
+            ]
+            if (info.ratio > info.globalRatio + 1e-9) {
+              lines.push(`  ⚠ ${info.ratio} > 全局 ${info.globalRatio}：不会有效果——compaction-basic 自己的 pre-step 会先压。想更早压请设成小于 ${info.globalRatio} 的值。`)
+            } else {
+              lines.push('  下一步生效，不用重启。')
+            }
+            return lines.join('\n')
+          }
+          const list = gate.list()
+          if (!list.length) return '[token_trim_sessions] 还没有任何会话记录（发一条消息后再看）。'
+          const lines = ['[token_trim_sessions] 每行：标题 | 会话 | ratio | 触发点 | 保留 | 最近动作']
+          for (const info of list) {
+            const flag = info.source === 'session' ? '*' : ' '
+            const name = info.shortTitle ?? info.sessionId.slice(-8)
+            lines.push(
+              `${flag} ${name}${info.live ? ' ●' : '  '} [${info.sessionId}] ratio=${info.ratio} ` +
+                `trigger=${info.triggerTokens.toLocaleString()} retain=${info.retainTokens.toLocaleString()} ` +
+                `last=${info.lastAction}${info.lastReason ? `(${info.lastReason})` : ''}`,
+            )
+          }
+          lines.push('* = 会话级覆盖；● = 当前活跃。设置：{sessionId, ratio:0.2–0.85}；清除：{sessionId, clear:true}')
+          return lines.join('\n')
+        },
+      })
+    } catch (error) {
+      logInit('token_trim_sessions tool FAILED: ' + (error && (error.stack || error.message || String(error))))
+    }
+  }
+
+  // 会话级压缩：根 ctx 的 agent/pre-step（payload.agent 指向当前会话）。
+  if (gate) {
+    try {
+      const wired = new Set()
+      let gateSawStep = false
+      const wire = (agent) => {
+        if (!agent?.id || wired.has(agent.id)) return
+        wired.add(agent.id)
+        gate.attach(agent)
+      }
+      ctx.on('agent/created', (payload) => wire(payload?.agent))
+      ctx.on('agent/pre-step', async (payload, next) => {
+        try {
+          const target = payload?.agent
+          if (!gateSawStep) {
+            gateSawStep = true
+            logInit(`[session-gate] pre-step listener fired (agent=${Boolean(target)} session=${target?.session?.id ?? '?'})`)
+          }
+          if (target?.session) await gate.beforeStep(target)
+        } catch (error) {
+          logInit('[session-gate] pre-step handler failed: ' + (error && (error.stack || error.message || String(error))))
+        }
+        return next()
+      })
+      ctx.on('agent/disposed', (payload) => {
+        try {
+          gate.detach(payload?.agent)
+          if (payload?.agent?.id) wired.delete(payload.agent.id)
+        } catch {}
+      })
+      logInit('session threshold gate registered')
+    } catch (error) {
+      logInit('session threshold gate FAILED: ' + (error && (error.stack || error.message || String(error))))
+    }
+  }
+
   if (typeof ctx.plugin === 'function') {
     import('./lib/remote.mjs')
       .then((module) => {
@@ -435,6 +562,7 @@ export function apply(ctx, config = {}) {
           dryRun: cfg.dryRun,
           caps: cfg.caps,
           profileDir: cfg.profileDir,
+          gate,
         })
         logInit('remote service registered (tokenTrim)')
       })

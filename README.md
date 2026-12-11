@@ -79,6 +79,17 @@ The compaction knobs (`thresholdRatio` / `retainRatio`) used to belong to `dsh-c
 - Two sliders live-compute the trigger and retention: `trigger = min(window × ratio, window − maxOutput − headroom)`, `retain = window × retainRatio`.
 - If `dsh-context-kit` is also running, the card is marked `context-kit also active` and saving is disabled to avoid fighting over the same keys.
 
+### Per-session compaction threshold (0.6.0)
+
+One global threshold treats every session the same, but a long task with big pasted files wants to compact earlier. This adds a per-session trigger:
+
+- Storage: `~/.dsh/token-trim/sessions.json`, one `ratio` (0.05–0.95) per session id.
+- How it fires: the plugin hooks `agent/pre-step`; when that session's `tokenMeter.measure()` exceeds `global trigger × (session ratio / global ratio)`, it compacts once via `compaction.compactRegion` before the step continues, with a per-session cooldown (60s). Range selection reuses `compaction-basic`'s rules so tool-call pairs are never split.
+- Entry points: the **Per-session compaction** card in Settings / Savings (slider + apply / reset, `●` marks the current session, each row shows the session title with the id on hover), or the `token_trim_sessions` tool (no args = list, `{sessionId, ratio}` = set, `{sessionId, clear:true}` = reset).
+- Titles come from the host's session cache under `~/.dsh/storages/session_projcache/sessions/` (read-only), so rows read like a real conversation title instead of a uuid.
+- **Earlier only, never later**: a ratio above the global one does not postpone compaction — `compaction-basic`'s own pre-step fires first.
+- At runtime the service is resolved through `agentPresets.serviceFor(agent, 'compaction')`: `compaction` lives inside the agent-preset isolated group, so a profile-level plugin cannot `inject` it.
+
 ## Measured on the author's machine
 
 19 days of real sessions, 279 rewrites, not a benchmark script:
@@ -192,6 +203,8 @@ Patch row `token-trim` in the DSH profile:
     coverageMaxSeg: 4       # max sections in the omitted-region index
     rerunClosure: true      # hand off "previous result was truncated" on same-target reruns
     rerunClosureWindowMs: 900000
+    sessionThresholds: true # per-session compaction trigger
+    sessionCooldownMs: 60000
     caps:
       pwsh: 2500
       cordis_inspect_query: 8000

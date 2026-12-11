@@ -122,6 +122,17 @@ window.__ModuleLoader__.load({
       winRetain: 'Keep verbatim',
       winSave: 'Save',
       winSaved: 'Saved. Restart DSH to apply.',
+      sessTitle: 'Per-session compaction',
+      sessHint: 'Give one session its own trigger point. When it crosses that point, the gate compacts once early; other sessions keep the global threshold. Takes effect on the next step — no restart.',
+      sessGlobal: 'global',
+      sessSession: 'session',
+      sessLive: 'live',
+      sessApply: 'Apply',
+      sessClear: 'Reset',
+      sessNone: 'No sessions yet. Open a session and its id appears here.',
+      sessNow: 'now',
+      sessLast: 'last',
+      sessStale: 'above global — no effect',
       winTrigger: 'triggers at',
       winKeep: 'keeps',
       winOfWindow: 'of window',
@@ -136,6 +147,17 @@ window.__ModuleLoader__.load({
       winRetain: '逐字保留',
       winSave: '保存',
       winSaved: '已保存，重启 DSH 后生效。',
+      sessTitle: '按会话压缩',
+      sessHint: '给某个会话单独的触发点：越过它就先压一次，其它会话仍用全局阈值。下一步生效，不用重启。',
+      sessGlobal: '全局',
+      sessSession: '会话',
+      sessLive: '在线',
+      sessApply: '应用',
+      sessClear: '还原',
+      sessNone: '还没有会话。打开一个会话后，它的 id 会出现在这里。',
+      sessNow: '当前',
+      sessLast: '最近',
+      sessStale: '高于全局，不生效',
       winTrigger: '触发于',
       winKeep: '保留',
       winOfWindow: '占窗口',
@@ -162,6 +184,7 @@ window.__ModuleLoader__.load({
       '.tg_btn:disabled { opacity: .5; cursor: default; }',
       '.tg_slider { flex: 1; min-width: 180px; accent-color: rgba(37,99,235,.9); }',
       '.tg_lab { min-width: 88px; font-size: 12px; opacity: .85; }',
+    '.tg_sessname { max-width: 260px; min-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }',
       '.tg_big { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }',
       '.tg_meta { font-size: 11px; opacity: .65; }',
       '.tg_note { font-size: 11px; opacity: .55; line-height: 1.5; }',
@@ -263,6 +286,9 @@ window.__ModuleLoader__.load({
         replay: () => call('replay', {}),
         windowStatus: () => call('windowStatus', {}),
         windowSave: (input) => call('windowSave', input || {}),
+        sessions: () => call('sessions', {}),
+        sessionSet: (input) => call('sessionSet', input || {}),
+        sessionClear: (input) => call('sessionClear', input || {}),
       }
     }
 
@@ -375,15 +401,90 @@ window.__ModuleLoader__.load({
           h('span', { className: 'tg_meta' }, winMsg || t('winHint'))))
     }
 
+    // 按会话压缩阈值：列出在线会话 + 已存覆盖，可单独调、可还原成全局。
+    function SessionCard(props) {
+      const t = props.t
+      const api = props.api
+      const me = props.sessionId || ''
+      const [data, setData] = React.useState(null)
+      const [draft, setDraft] = React.useState({})
+      const [busy, setBusy] = React.useState('')
+      const [msg, setMsg] = React.useState('')
+
+      const load = function () {
+        api.sessions()
+          .then(function (value) { setData(value || { sessions: [] }) })
+          .catch(function (cause) { setData({ available: false, error: String((cause && cause.message) || cause) }) })
+      }
+      React.useEffect(function () { load() }, [api])
+
+      if (!data || data.available === false) return null
+      const sessions = data.sessions || []
+      const edit = function (row) {
+        setBusy(row.sessionId)
+        setMsg('')
+        api.sessionSet({ sessionId: row.sessionId, ratio: Number(draft[row.sessionId] ?? row.ratio) })
+          .then(load)
+          .catch(function (cause) { setMsg(String((cause && cause.message) || cause)) })
+          .then(function () { setBusy('') })
+      }
+      const reset = function (row) {
+        setBusy(row.sessionId)
+        setMsg('')
+        api.sessionClear({ sessionId: row.sessionId })
+          .then(load)
+          .catch(function (cause) { setMsg(String((cause && cause.message) || cause)) })
+          .then(function () { setBusy('') })
+      }
+
+      return h('div', { className: 'tg_card' },
+        h('div', { className: 'tg_cardhead' },
+          h('strong', null, t('sessTitle')),
+          data.file ? h('span', { className: 'tg_meta' }, data.file) : null),
+        h('p', { className: 'tg_meta' }, t('sessHint')),
+        sessions.length === 0 ? h('div', { className: 'tg_meta' }, t('sessNone')) : null,
+        sessions.map(function (row) {
+          const globalRatio = Number(row.globalRatio) > 0 ? Number(row.globalRatio) : 0.4
+          // 只能提前：超过全局阈值就没有意义（compaction-basic 自己的 pre-step 会先压），
+          // 所以滑杆上限就是全局值，别留一个拖了也不生效的区间。
+          const maxRatio = Math.min(0.85, Math.max(0.25, globalRatio))
+          const raw = Number(draft[row.sessionId] ?? row.ratio)
+          const ratio = Math.min(raw, maxRatio)
+          const stale = raw > globalRatio + 1e-9
+          const isMe = me && row.sessionId === me
+          const shortId = String(row.sessionId).replace(/^session-/, '').slice(-8)
+          const name = row.shortTitle || row.firstPrompt || shortId
+          return h('div', { key: row.sessionId, className: 'tg_row', style: isMe ? { fontWeight: 600 } : null },
+            h('span', { className: 'tg_sessname', title: row.title || row.sessionId }, (isMe ? '● ' : '') + name),
+            h('span', { className: 'tg_meta' }, shortId),
+            row.live ? h('span', { className: 'tg_chip' }, t('sessLive')) : null,
+            h('span', { className: 'tg_chip' }, row.source === 'session' ? t('sessSession') : t('sessGlobal')),
+            stale ? h('span', { className: 'tg_chip' }, t('sessStale')) : null,
+            h('input', {
+              className: 'tg_slider', type: 'range', min: 0.2, max: maxRatio, step: 0.01, value: ratio,
+              onChange: function (event) {
+                const next = Object.assign({}, draft)
+                next[row.sessionId] = Number(event.target.value)
+                setDraft(next)
+              },
+            }),
+            h('span', { className: 'tg_meta' }, Math.round(ratio * 100) + '% · ' + fmtK(row.triggerTokens) + (stale ? ' > ' + Math.round(globalRatio * 100) + '%' : '')),
+            h('span', { className: 'tg_meta' }, row.lastAction === 'compacted' ? t('sessLast') + ' ✓ ' + (row.lastReason || '') : (row.lastReason || '')),
+            h('button', { className: 'tg_btn', type: 'button', disabled: busy === row.sessionId, onClick: function () { edit(row) } }, t('sessApply')),
+            h('button', { className: 'tg_btn', type: 'button', disabled: busy === row.sessionId, onClick: function () { reset(row) } }, t('sessClear')))
+        }),
+        msg ? h('div', { className: 'tg_meta' }, msg) : null,
+        data.error ? h('div', { className: 'tg_err' }, String(data.error)) : null)
+    }
+
     // Settings 里的独立小节（原先属于 dsh-context-kit 的 settings.section）。
-    // 直接调用 WindowCard 而不是 h(WindowCard) 是为了让 panel-smoke 的迷你渲染器
-    // 也能真正执行它的 hooks（它不递归挂载子组件）。
     function WindowPanel(props) {
       return h('div', { className: 'tg_view' },
         h('div', { className: 'tg_head' },
           h('h2', null, props.t('winTitle')),
           h('p', null, props.t('winHint'))),
-        WindowCard({ t: props.t, api: props.api }))
+        WindowCard({ t: props.t, api: props.api }),
+        SessionCard({ t: props.t, api: props.api, sessionId: props.sessionId || '' }))
     }
 
     function Panel(props) {
@@ -490,6 +591,7 @@ window.__ModuleLoader__.load({
 
       // 上下文窗口（阈值）卡片：与 Settings 里那块同一组件、同一数据源。
       rows.push(h(WindowCard, { key: 'window', t: t, api: api }))
+      rows.push(h(SessionCard, { key: 'sessions', t: t, api: api, sessionId: sessionId }))
 
       if (model) {
         const rt = replay && replay.totals ? replay.totals : null

@@ -86,6 +86,17 @@ dsh plugin add dsh-token-trim
     profileDir: C:\Users\<you>\.dsh\profiles\clean
 ```
 
+### 按会话压缩阈值（0.6.0）
+
+全局阈值对每个会话都一样，但有些会话（长任务、贴大文件的那种）需要更早压一次。这块给每个会话单独设触发点：
+
+- 存储：`~/.dsh/token-trim/sessions.json`，按 sessionId 存 `ratio`（0.05–0.95）。
+- 生效方式：本插件挂 `agent/pre-step`，一旦该会话的 `tokenMeter.measure()` 超过 `全局触发点 × (会话 ratio / 全局 ratio)`，就用 `compaction.compactRegion` 当场压一次再放行，带 per-session 冷却（默认 60s）。范围选取复用 `compaction-basic` 的口径（工具调用对不劈开）。
+- 入口：Settings / Savings 里的**按会话压缩**卡片（滑杆 + 应用 / 还原，`●` 标当前会话，行首显示会话标题，悬停看完整 id），或工具 `token_trim_sessions`（空参列出、`{sessionId, ratio}` 设置、`{sessionId, clear:true}` 还原）。
+- 标题来自宿主在 `~/.dsh/storages/session_projcache/sessions/` 里的会话缓存（只读），所以卡片里看到的是"插件开发与发布收尾验证"这种名字，不是一串 uuid。
+- **只能提前，不能推迟**：设得比全局 ratio 更大不会让压缩更晚发生，因为 `compaction-basic` 自己的 pre-step 会先触发。
+- 运行时取值走 `agentPresets.serviceFor(agent, 'compaction')`——`compaction` 是挂在 agent preset 隔离组里的服务，profile 级插件 `inject` 不到它。
+
 ## 在作者机器上的实测
 
 19 天真实会话，279 次改写，不是跑分脚本：
@@ -173,6 +184,8 @@ dsh plugin add dsh-token-trim
     coverageMaxSeg: 4       # 省略区索引最多几段
     rerunClosure: true      # 同目标重跑时交接"上次被截断"
     rerunClosureWindowMs: 900000
+    sessionThresholds: true # 按会话压缩阈值（本会话设了 ratio 就提前压）
+    sessionCooldownMs: 60000
     caps:
       pwsh: 2500
       cordis_inspect_query: 8000
