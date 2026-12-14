@@ -497,17 +497,24 @@ export function apply(ctx, config = {}) {
           }
           const list = gate.list()
           if (!list.length) return '[token_trim_sessions] 还没有任何会话记录（发一条消息后再看）。'
-          const lines = ['[token_trim_sessions] 每行：标题 | 会话 | ratio | 触发点 | 保留 | 最近动作']
+          const lines = ['[token_trim_sessions] 每行：标题 | 会话 | ratio | 触发点 | 保留 | 成本 | 最近动作']
           for (const info of list) {
             const flag = info.source === 'session' ? '*' : ' '
-            const name = info.shortTitle ?? info.sessionId.slice(-8)
+            const name = info.shortTitle ?? (info.firstPrompt ? `${info.firstPrompt.slice(0, 18)}…` : '（未命名）')
+            const cost = info.cost
+            const costText = cost
+              ? `¥${cost.cny < 0.01 ? '<0.01' : cost.cny.toFixed(2)}·${Math.round((cost.cacheHitRate ?? 0) * 100)}%·${
+                  cost.avgContext ? Math.round(cost.avgContext / 1000) + 'K/步' : '-'
+                }`
+              : '-'
             lines.push(
               `${flag} ${name}${info.live ? ' ●' : '  '} [${info.sessionId}] ratio=${info.ratio} ` +
                 `trigger=${info.triggerTokens.toLocaleString()} retain=${info.retainTokens.toLocaleString()} ` +
+                `cost=${costText} ` +
                 `last=${info.lastAction}${info.lastReason ? `(${info.lastReason})` : ''}`,
             )
           }
-          lines.push('* = 会话级覆盖；● = 当前活跃。设置：{sessionId, ratio:0.2–0.85}；清除：{sessionId, clear:true}')
+          lines.push('* = 会话级覆盖；● = 当前活跃；cost = 折算费用·缓存命中率·平均每步上下文。设置：{sessionId, ratio:0.2–0.85}；清除：{sessionId, clear:true}')
           return lines.join('\n')
         },
       })
@@ -554,9 +561,12 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.plugin === 'function') {
     import('./lib/remote.mjs')
-      .then((module) => {
+      .then(async (module) => {
         const RemoteService = module.TokenTrimRemoteService ?? module.TokenGuardRemoteService
-        ctx.plugin(RemoteService, {
+        // `await` matters: an activation failure (e.g. a protocol/cordis
+        // mismatch rejecting in the service constructor) must not be logged
+        // as a successful registration.
+        await ctx.plugin(RemoteService, {
           manifest: cfg.manifest,
           artifactDir: cfg.artifactDir,
           dryRun: cfg.dryRun,

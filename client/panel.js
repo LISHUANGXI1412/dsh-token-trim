@@ -133,6 +133,10 @@ window.__ModuleLoader__.load({
       sessNow: 'now',
       sessLast: 'last',
       sessStale: 'above global — no effect',
+      sessUntitled: '(untitled)',
+      sessPerStep: '/step',
+      sessThrash: 'thrash risk',
+      sessThrashHint: 'Trigger is too close to the retained tail: it will compact again right after compacting. Raise the ratio or lower the retain ratio.',
       winTrigger: 'triggers at',
       winKeep: 'keeps',
       winOfWindow: 'of window',
@@ -158,6 +162,10 @@ window.__ModuleLoader__.load({
       sessNow: '当前',
       sessLast: '最近',
       sessStale: '高于全局，不生效',
+      sessUntitled: '（未命名）',
+      sessPerStep: '/步',
+      sessThrash: '会反复压',
+      sessThrashHint: '触发点离保留量太近：压完立刻又超阈值，一个回合里会反复压缩。把阈值调高、或把逐字保留调低。',
       winTrigger: '触发于',
       winKeep: '保留',
       winOfWindow: '占窗口',
@@ -267,6 +275,27 @@ window.__ModuleLoader__.load({
     function fmtK(value) {
       const n = Number(value) || 0
       return n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'K' : String(n)
+    }
+
+    function fmtCny(value) {
+      const n = Number(value) || 0
+      if (n <= 0) return '¥0'
+      if (n < 0.01) return '<¥0.01'
+      return '¥' + (n < 1 ? n.toFixed(3) : n.toFixed(2))
+    }
+
+    /** 一行成本摘要：¥累计 · 缓存命中率 · 平均每步上下文。t 必须由调用方传入（模块作用域拿不到组件 props）。 */
+    function costText(cost, t) {
+      if (!cost || !cost.tokens) return null
+      try {
+        const parts = [fmtCny(cost.cny)]
+        if (cost.cacheHitRate !== null && cost.cacheHitRate !== undefined) parts.push(Math.round(cost.cacheHitRate * 100) + '%')
+        if (cost.avgContext) parts.push(fmtK(cost.avgContext) + (typeof t === 'function' ? t('sessPerStep') : '/step'))
+        return parts.join(' · ')
+      } catch {
+        // 成本字段是加分项，算不出来就不显示，绝不能让整页白屏
+        return null
+      }
     }
 
     function makeApi(ctx) {
@@ -444,6 +473,17 @@ window.__ModuleLoader__.load({
         h('p', { className: 'tg_meta' }, t('sessHint')),
         sessions.length === 0 ? h('div', { className: 'tg_meta' }, t('sessNone')) : null,
         sessions.map(function (row) {
+          // 单行渲染出错只降级这一行：整卡片白屏比少一行严重得多（0.7.0 踩过一次）。
+          const wrap = function (fn) {
+            try {
+              return fn()
+            } catch (cause) {
+              return h('div', { key: row.sessionId, className: 'tg_row tg_err' },
+                h('span', { className: 'tg_sessname' }, String(row.sessionId).slice(-8)),
+                h('span', { className: 'tg_err' }, String((cause && cause.message) || cause)))
+            }
+          }
+          return wrap(function () {
           const globalRatio = Number(row.globalRatio) > 0 ? Number(row.globalRatio) : 0.4
           // 只能提前：超过全局阈值就没有意义（compaction-basic 自己的 pre-step 会先压），
           // 所以滑杆上限就是全局值，别留一个拖了也不生效的区间。
@@ -453,13 +493,17 @@ window.__ModuleLoader__.load({
           const stale = raw > globalRatio + 1e-9
           const isMe = me && row.sessionId === me
           const shortId = String(row.sessionId).replace(/^session-/, '').slice(-8)
-          const name = row.shortTitle || row.firstPrompt || shortId
+          // 有些会话还没有标题（空会话、标题生成未跑）：别退化成只显示短 id，看着像 bug。
+          const hasTitle = !!(row.shortTitle || row.firstPrompt)
+          const name = hasTitle ? (row.shortTitle || row.firstPrompt) : t('sessUntitled')
           return h('div', { key: row.sessionId, className: 'tg_row', style: isMe ? { fontWeight: 600 } : null },
-            h('span', { className: 'tg_sessname', title: row.title || row.sessionId }, (isMe ? '● ' : '') + name),
+            h('span', { className: 'tg_sessname', title: row.title || row.firstPrompt || row.sessionId }, (isMe ? '● ' : '') + name),
             h('span', { className: 'tg_meta' }, shortId),
+            costText(row.cost, t) ? h('span', { className: 'tg_meta', title: (row.cost.steps || 0) + ' steps' }, costText(row.cost, t)) : null,
             row.live ? h('span', { className: 'tg_chip' }, t('sessLive')) : null,
             h('span', { className: 'tg_chip' }, row.source === 'session' ? t('sessSession') : t('sessGlobal')),
             stale ? h('span', { className: 'tg_chip' }, t('sessStale')) : null,
+            row.thrashRisk ? h('span', { className: 'tg_chip', title: t('sessThrashHint') }, t('sessThrash')) : null,
             h('input', {
               className: 'tg_slider', type: 'range', min: 0.2, max: maxRatio, step: 0.01, value: ratio,
               onChange: function (event) {
@@ -472,6 +516,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'tg_meta' }, row.lastAction === 'compacted' ? t('sessLast') + ' ✓ ' + (row.lastReason || '') : (row.lastReason || '')),
             h('button', { className: 'tg_btn', type: 'button', disabled: busy === row.sessionId, onClick: function () { edit(row) } }, t('sessApply')),
             h('button', { className: 'tg_btn', type: 'button', disabled: busy === row.sessionId, onClick: function () { reset(row) } }, t('sessClear')))
+          })
         }),
         msg ? h('div', { className: 'tg_meta' }, msg) : null,
         data.error ? h('div', { className: 'tg_err' }, String(data.error)) : null)
@@ -728,6 +773,8 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots', 'connection', 'locale'],
+      // 测试钩子：渲染辅助函数本身最容易在白屏类 bug 里背锅，单独暴露给 test/client.mjs。
+      __test__: { costText, fmtCny, fmtK },
       apply(ctx) {
         const style = document.createElement('style')
         style.dataset.plugin = 'dsh-token-trim'
@@ -764,3 +811,4 @@ window.__ModuleLoader__.load({
     }
   },
 })
+

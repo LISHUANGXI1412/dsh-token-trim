@@ -487,6 +487,40 @@ test('compactionPrompt=layered 时替换压缩指令，普通请求不动', asyn
   assert.equal(normal.messages[0].content[0].text, 'hello', '非压缩请求不应被改')
 })
 
+// 0.3.0-rc.1 起 compaction-basic 的 COMPACTION_INSTRUCTION 改成了
+// "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary ..."，
+// 不再包含旧标记 'acting as a compaction engine'；这里锁住新格式也能被识别和替换。
+const compactionOptionsNew = () => ({
+  purpose: 'compaction',
+  provider: 'p',
+  model: 'm',
+  messages: [
+    { role: 'system', content: [{ type: 'text', text: 'you are an assistant' }] },
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    {
+      role: 'user',
+      content: [{
+        type: 'text',
+        text: 'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.',
+      }],
+    },
+  ],
+})
+
+test('新版压缩指令（CONTEXT CHECKPOINT COMPACTION）也能被 layered 替换', async (h8) => {
+  const stream = lastHandlers['llm/stream']
+  assert.ok(stream, '应注册 llm/stream 监听')
+  let nextCount = 0
+  const next = () => { nextCount += 1; return 'stream' }
+  const options = compactionOptionsNew()
+  assert.equal(await stream(options, next), 'stream')
+  assert.equal(nextCount, 1, '必须放行给下游')
+  const last = options.messages[options.messages.length - 1]
+  assert.ok(last.content[0].text.includes('FIRST tier the material'), '新版压缩指令应被换成分层指令')
+  assert.ok(last.content[0].text.includes('MUST-KEEP'), '应含 MUST-KEEP 档位')
+  assert.equal(options.messages[0].content[0].text, 'you are an assistant', '前缀消息不能动')
+})
+
 test('compactionPrompt=default 时压缩请求原样放行（默认不改变行为）', async (h) => {
   const stream = lastHandlers['llm/stream']
   assert.ok(stream, '钩子应注册（决定发生在请求时，便于热切换）')
@@ -638,6 +672,8 @@ for (const c of cases) {
           ? { rerunClosure: false }
           : c.name.startsWith('compactionPrompt=layered')
             ? { compactionPrompt: 'layered', manifest: path.join(tmp, 'cp-a', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-a', 'artifacts') }
+            : c.name.startsWith('新版压缩指令')
+              ? { compactionPrompt: 'layered', manifest: path.join(tmp, 'cp-f', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-f', 'artifacts') }
             : c.name.startsWith('压缩请求结构不符')
               ? { compactionPrompt: 'layered', manifest: path.join(tmp, 'cp-b', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-b', 'artifacts') }
               : c.name.startsWith('compaction_prompt 工具')

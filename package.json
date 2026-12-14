@@ -46,10 +46,11 @@
     "./icon": "./icon.svg"
   },
   "scripts": {
-    "test": "node test/run.mjs"
+    "test": "node test/run.mjs",
+    "test:all": "node test/run.mjs && node --test test/session-thresholds.mjs test/cost.mjs test/remote.test.mjs && node test/client.mjs"
   },
   "dependencies": {
-    "@deepseek-ai/dsh-typert-protocol": "0.2.1-rc.2"
+    "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.1"
   },
   "dsh": {
     "bundle": {
@@ -66,3 +67,4 @@
     }
   }
 }
+
