@@ -155,7 +155,7 @@ As of 2026-12-20, from real sessions recorded in `~/.dsh/token-trim/manifest.jso
 | rewrites (excluding `guard_query` fetches) | 3,567 | 3,240 | 1,357 |
 | characters rewritten | 36,744,171 → 8,447,928 | 32,796,102 → 7,434,823 | 6,964,643 → 2,763,316 |
 | character cut | **−77.0%** | **−77.3%** | **−60.3%** |
-| characters not re-sent (rough tokens) | 28.3M (≈7.1M) | 25.4M (≈6.3M) | 4.2M (≈1.1M) |
+| characters not re-sent (rough tokens) | 28.3M (≈8.7M) | 25.4M (≈7.8M) | 4.2M (≈1.3M) |
 | `guard_query` fetches | 228 | 228 | 92 |
 
 Top affected tools (all time, by characters saved; rewrites / original → visible / cut):
@@ -171,7 +171,7 @@ Top affected tools (all time, by characters saved; rewrites / original → visib
 | `team_task_list` | 31 | 735,745 → 184,097 | **−75.0%** |
 | `job_output` | 22 | 631,454 → 84,878 | **−86.6%** |
 
-Fetch kinds: `pattern` 83, `range` 84, `section` 48, `index` 11, `around` 2. Tokens are a rough chars ÷ 4 estimate; the real ratio depends on content.
+Fetch kinds: `pattern` 83, `range` 84, `section` 48, `index` 11, `around` 2. Tokens use the plugin's own 0.306 tokens/char convention as a rough estimate; the real ratio depends on content.
 
 Read these numbers carefully:
 
@@ -184,10 +184,17 @@ Read these numbers carefully:
   plugin starts to hurt instead of help.
 - **Measured replay (in the tab).** Reads the real session logs and charges each rewrite once at the miss
   price and once per later request until the next compaction; the threshold side replays the measured
-  per-step deltas under the current policy (`0.4 / 0.12`) and the shipped default (`0.8 / 0.16`). On the
-  author's session this came out at **−30.6% compaction + −5.3% trimming ≈ −35.8% net**; the −41.3% figure
-  is the older corpus-level model kept as a comparison. Rewrites from before session ids existed are counted
-  but not priced, and the tab says so.
+  per-step deltas under the current policy (`0.4 / 0.12`) and the shipped default (`0.8 / 0.16`). Rerun on
+  2026-12-20: **−30.0% compaction + −4.7% trimming ≈ −34.7% gross**; after the panel's suspected-rework
+  deduction (~3.5 percentage points) **≈ −31% net**. The −41.3% figure is the older corpus-level model kept
+  as a comparison. Rewrites from before session ids existed are counted but not priced, and the tab says so.
+- **Trimming layer in bill terms (2026-12-20).** The 2,181 rewrites in the last 30 days that align to real
+  steps equal roughly 5.0M uncached miss tokens + 467M effective cache-read tokens; at `deepseek-flash`
+  list prices that is about **¥16**, or **4%–5%** of the total bill for the period (≈ ¥370–380), and about
+  **−4.9%** within the sessions that align. The replay uses relative weights (hit:miss:output = 1:10:15)
+  while the CNY conversion uses real prices (1:50:200), so read both as orders of magnitude. Trimming only
+  touches input; the real ledger is dominated by output (37.9% of the last 7 days) and cache-hit resends
+  (35.9%), and the 0.8.0 behaviour guidelines are not counted yet.
 
 ### How rework is counted (revised 2026-11-17)
 
