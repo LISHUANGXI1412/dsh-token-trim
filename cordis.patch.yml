@@ -1,5 +1,6 @@
-# dsh-token-trim: 一个包两个 Host 入口 + 一个会话视图（视图由 package.json 的 dsh.client 声明）。
+# dsh-token-trim: 一个包三个 Host 入口 + 一个会话视图（视图由 package.json 的 dsh.client 声明）。
 # - token-trim：工具结果进上下文前的确定性治理（摘要 / 截断 / 重跑差异 / 原文落盘 / guard_query 取回）
+# - token-trim-guidelines：system prompt 里的「Token 效率约定」（少写 / 少来回 / 少整读重跑）
 # - token-trim-index：上下文索引（在 system prompt 里给一段「有什么、在哪」的指针）
 - insert:
     - id: token-trim
@@ -10,6 +11,13 @@
         minChars: 1200
         capsDefault: 6000
         maxFetches: 2
+    - id: token-trim-guidelines
+      name: dsh-token-trim/guidelines-host
+      config:
+        enabled: true
+        injectMode: section
+        sectionName: token-trim:guidelines
+        sectionOrder: 10400
     - id: token-trim-index
       name: dsh-token-trim/index-host
       config:

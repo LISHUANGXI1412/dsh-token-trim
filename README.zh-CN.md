@@ -13,6 +13,7 @@ dsh plugin add dsh-token-trim
 重启 DSH，你会得到：
 
 - `token-trim`（宿主）：在 `tools/post-execute` 上改写工具结果；
+- `token-trim-guidelines`（宿主）：一小段系统提示「Token 效率约定」，用行为约束减少输出、往返与重读；
 - `token-trim-index`（宿主）：一小段系统提示，列出最近的 artifact 和碰过的路径；
 - **节省**视图标签（与「对话 / 轨迹 / 统计」并列），以及 `guard_query` 工具。
 
@@ -131,6 +132,27 @@ SWEEP_RATIOS=0.3,0.2,0.16 SWEEP_RETAIN=0.08 node scripts/sweep.mjs 588c5fb9
 **低于约 0.16 会崩溃**：触发点逼近保留尾部，压完立刻又超阈值，一个回合里反复压缩（0.14 实测 701 次，成本反涨）。
 所以面板加了一个红色 `会反复压` 标记：`触发点 − 保留量 < 32K` 时提示。
 
+### Token 效率约定（0.8.0）
+
+前面的机制都在"省输入"，但真实账本（`session_projcache`）里近 7 天成本的大头其实是：**输出 37.9%**（4 CNY/M，是缓存命中的 200 倍）、**缓存命中输入 35.9%**（每轮重发整段上下文）、**未命中输入 26.2%**。所以 0.8.0 往 system prompt 里加了一段静态的「Token 效率约定」，用行为约束省 token：
+
+- 约束六件事：结论先行、不复述代码/不贴整文件/不写长总结；独立工具调用并行发出、少试探；读文件优先 `grep/glob/offset/limit` 或 `guard_query`、写文件优先局部编辑；只跑最小相关验证、不重复跑；不主动写额外文档；长任务提醒分阶段或开新会话。
+- 实现是独立的宿主行 `token-trim-guidelines`（`guidelines-host.js`）：调用 `ctx.systemPrompt.section()` 注册 `token-trim:guidelines`，order `10400`（在 persona suffix `10200` 之后、上下文索引 `10500` 之前）。
+- 文本静态（`interpolate: false`，`text()` 返回常量），不随步数/时间变化，**不会触发 in-history 的 system 更新**，因此不会重发或打断前缀缓存。
+- 失败开放：全局 section 注册被拒（如重名）时自动退到 per-agent 注册（同 `token-trim-index` 的退化路径）；`enabled: false` 或 `injectMode: none` 不注册任何东西。
+- 不改预设、不碰人设；`text` 可整段替换成你自己的约定。
+
+```yaml
+- id: token-trim-guidelines
+  name: dsh-token-trim/guidelines-host
+  config:
+    enabled: true
+    injectMode: section   # section | none（只关注入，用来观察成本）
+    sectionName: token-trim:guidelines
+    sectionOrder: 10400
+    # text: |             # 可选：整段替换内置的「Token 效率约定」
+```
+
 ## 在作者机器上的实测
 
 19 天真实会话，279 次改写，不是跑分脚本：
@@ -230,6 +252,19 @@ SWEEP_RATIOS=0.3,0.2,0.16 SWEEP_RETAIN=0.08 node scripts/sweep.mjs 588c5fb9
 ```
 
 `dryRun: true` 是最诚实的试用方式：节省视图会填满，上下文不变。
+
+另有一行 `token-trim-guidelines`（0.8.0）控制系统提示里的行为约定：
+
+```yaml
+- id: token-trim-guidelines
+  name: dsh-token-trim/guidelines-host
+  config:
+    enabled: true
+    injectMode: section   # section | none（只关注入）
+    sectionName: token-trim:guidelines
+    sectionOrder: 10400   # persona suffix(10200) 之后、上下文索引(10500) 之前
+    # text: |             # 可选：整段替换内置的「Token 效率约定」
+```
 
 ## 节省视图
 

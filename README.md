@@ -18,6 +18,7 @@ dsh plugin add dsh-token-trim
 Restart DSH. You get:
 
 - `token-trim` (host): rewrites tool results on `tools/post-execute`;
+- `token-trim-guidelines` (host): a short system-prompt section — the Token efficiency guidelines — steering behaviour to cut output, round-trips and re-reads;
 - `token-trim-index` (host): a small system-prompt section listing recent artifacts and touched paths;
 - **Savings** view tab next to Chat / Trajectory / Stats, plus the `guard_query` tool.
 
@@ -89,6 +90,27 @@ One global threshold treats every session the same, but a long task with big pas
 - Titles come from the host's session cache under `~/.dsh/storages/session_projcache/sessions/` (read-only), so rows read like a real conversation title instead of a uuid.
 - **Earlier only, never later**: a ratio above the global one does not postpone compaction — `compaction-basic`'s own pre-step fires first.
 - At runtime the service is resolved through `agentPresets.serviceFor(agent, 'compaction')`: `compaction` lives inside the agent-preset isolated group, so a profile-level plugin cannot `inject` it.
+
+### Token efficiency guidelines (0.8.0)
+
+Every mechanism above trims **input**, but the real ledger (`session_projcache`) shows the last 7 days split roughly as **output 37.9%** (4 CNY/M — 200× a cache hit), **cache-hit input 35.9%** (the whole context re-sent every step), and **uncached input 26.2%**. 0.8.0 adds a static **Token efficiency guidelines** section to the system prompt so behaviour itself saves tokens:
+
+- Six rules: lead with the conclusion and never restate code, paste whole files or write long summaries; batch independent tool calls in parallel and skip trial-and-error loops; prefer `grep/glob/offset/limit` or `guard_query` over whole-file reads, and local edits over whole-file writes; run only the minimal relevant validation and never repeat it; write no extra docs unless asked; remind the user to split long tasks or start a new session.
+- Implemented as a separate host row `token-trim-guidelines` (`guidelines-host.js`): registers `token-trim:guidelines` via `ctx.systemPrompt.section()` at order `10400` (after persona suffix `10200`, before the context index `10500`).
+- The text is static (`interpolate: false`; `text()` returns a constant), so it never changes with step or time and **never triggers an in-history system update** or breaks the prefix cache.
+- Fails open: if the global section is rejected (e.g. duplicate name) it falls back to per-agent registration like `token-trim-index`; `enabled: false` or `injectMode: none` registers nothing.
+- Leaves presets and personas untouched; `text` replaces the built-in rules wholesale.
+
+```yaml
+- id: token-trim-guidelines
+  name: dsh-token-trim/guidelines-host
+  config:
+    enabled: true
+    injectMode: section   # section | none (observe cost only, inject nothing)
+    sectionName: token-trim:guidelines
+    sectionOrder: 10400
+    # text: |             # optional: replace the built-in guidelines wholesale
+```
 
 ## Measured on the author's machine
 
@@ -215,6 +237,19 @@ Patch row `token-trim` in the DSH profile:
 ```
 
 `dryRun: true` is the honest way to try it: the Savings tab fills up, the context does not change.
+
+A separate row `token-trim-guidelines` (0.8.0) controls the behavioural guidelines in the system prompt:
+
+```yaml
+- id: token-trim-guidelines
+  name: dsh-token-trim/guidelines-host
+  config:
+    enabled: true
+    injectMode: section   # section | none (inject nothing)
+    sectionName: token-trim:guidelines
+    sectionOrder: 10400   # after persona suffix (10200), before the context index (10500)
+    # text: |             # optional: replace the built-in Token efficiency guidelines
+```
 
 ## Savings view
 

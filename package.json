@@ -1,7 +1,7 @@
 {
   "name": "dsh-token-trim",
-  "version": "0.7.0",
-  "description": "Tool-result trimmer for DeepSeek Harness: structural summaries, head/tail truncation, repeat deltas and artifact spill before results enter the context — plus a context index and a measured savings view.",
+  "version": "0.8.0",
+  "description": "Tool-result trimmer for DeepSeek Harness: structural summaries, head/tail truncation, repeat deltas and artifact spill before results enter the context — plus efficiency guidelines, a context index and a measured savings view.",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
@@ -28,6 +28,7 @@
   "files": [
     "index.js",
     "index-host.js",
+    "guidelines-host.js",
     "lib/",
     "client/",
     "locale/",
@@ -41,13 +42,14 @@
   "exports": {
     ".": "./index.js",
     "./index-host": "./index-host.js",
+    "./guidelines-host": "./guidelines-host.js",
     "./client": "./client/panel.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "scripts": {
     "test": "node test/run.mjs",
-    "test:all": "node test/run.mjs && node --test test/session-thresholds.mjs test/cost.mjs test/remote.test.mjs && node test/client.mjs"
+    "test:all": "node test/run.mjs && node --test test/session-thresholds.mjs test/guidelines.mjs test/cost.mjs test/remote.test.mjs && node test/client.mjs"
   },
   "dependencies": {
     "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.1"

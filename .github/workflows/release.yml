@@ -31,12 +31,14 @@ jobs:
         run: |
           node --check index.js
           node --check index-host.js
+          node --check guidelines-host.js
           node --check client/panel.js
           node test/run.mjs
           node test/cross-agent.mjs
           node test/replay.mjs
           node test/rework.mjs
           node test/policy.mjs
+          node --test test/guidelines.mjs
           node tools/panel-smoke.mjs
           npm.cmd pack --dry-run
 
