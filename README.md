@@ -1,6 +1,6 @@
 # dsh-token-trim
 
-> 如果这个插件帮到了你，欢迎给仓库点个 Star ⭐：https://github.com/LISHUANGXI1412/dsh-token-trim
+> If this plugin helps you, consider giving the repo a star ⭐: https://github.com/LISHUANGXI1412/dsh-token-trim
 
 Trim tool results **before they enter the model context** — structural summaries, head/tail caps, repeat
 deltas, and an artifact spill you can search back. Ships with a context index and a **measured savings view**
@@ -91,6 +91,40 @@ One global threshold treats every session the same, but a long task with big pas
 - **Earlier only, never later**: a ratio above the global one does not postpone compaction — `compaction-basic`'s own pre-step fires first.
 - At runtime the service is resolved through `agentPresets.serviceFor(agent, 'compaction')`: `compaction` lives inside the agent-preset isolated group, so a profile-level plugin cannot `inject` it.
 
+### Cost meter (0.7.0)
+
+Each row in the same card also carries a string of small text: `¥24.81 · 98% · 235K/step` — **cumulative cost estimate**, **cache-hit rate**, and **average context per step**.
+
+- Data comes from the host's own ledger (`tokenUsage.totals` / `sessionStats` / `contextBreakdown` in `session_projcache`), not an estimate;
+- Converted with the official `deepseek-flash` price list (cache hit 0.02 / miss 1 / output 4 CNY per million tokens), and Beijing-time peak/off-peak is applied automatically (off-peak costs half of peak);
+- The price table lives in `lib/pricing.cjs`; to switch models or adjust prices, edit that single file;
+- When the ledger cannot be read the fields are `null` — it never invents a flattering number.
+
+### Compaction threshold sweep (0.7.0)
+
+`scripts/sweep.mjs` replays historical session logs to estimate total cost at different trigger points (no live session, no config changes):
+
+```bash
+node scripts/sweep.mjs <session id prefix…>
+SWEEP_RATIOS=0.3,0.2,0.16 SWEEP_RETAIN=0.08 node scripts/sweep.mjs 588c5fb9
+```
+
+Measured curve on a local session (2,200 steps, retain=0.08):
+
+| ratio | compactions | cost (CNY) |
+|---|---:|---:|
+| 0.30 (current) | 8 | 14.04 |
+| 0.26 | 10 | 13.02 |
+| 0.22 | 14 | 12.13 |
+| 0.20 | 17 | 11.79 |
+| 0.18 | 21 | 11.34 |
+| 0.16 | 28 | 11.00 |
+| 0.14 | 41 | 10.81 |
+
+The pattern: 0.3 → 0.2 saves about 16%; below that the benefit flattens quickly while compactions double.
+**Below ~0.16 it collapses**: the trigger approaches the retained tail, so the very next step is over the threshold again and compacts repeatedly within a single turn (0.14 measured 701 compactions, cost goes up).
+The panel therefore adds a red `thrash risk` marker when `trigger − retain < 32K`.
+
 ### Token efficiency guidelines (0.8.0)
 
 Every mechanism above trims **input**, but the real ledger (`session_projcache`) shows the last 7 days split roughly as **output 37.9%** (4 CNY/M — 200× a cache hit), **cache-hit input 35.9%** (the whole context re-sent every step), and **uncached input 26.2%**. 0.8.0 adds a static **Token efficiency guidelines** section to the system prompt so behaviour itself saves tokens:
@@ -114,23 +148,38 @@ Every mechanism above trims **input**, but the real ledger (`session_projcache`)
 
 ## Measured on the author's machine
 
-19 days of real sessions, 279 rewrites, not a benchmark script:
+As of 2026-12-20, from real sessions recorded in `~/.dsh/token-trim/manifest.jsonl` (not a benchmark script):
 
-| metric | value |
-| --- | --- |
-| characters rewritten | 3,493,915 → 876,875 (**−74.9%**) |
-| tokens not re-sent | ≈ 800K |
-| tools affected | `pwsh` 163, `cordis_inspect_query` 58, `plugin_manager` 20, `grep` 9, `read` 14, … |
-| bill estimate (compaction tuning × this layer) | **−41.4%** (offline replay) |
-| suspected rework deducted | 16 reruns, **−0.13%** |
-| **net bill estimate** | **−41.3%** |
+| metric | all time | last 30 days | last 7 days |
+| --- | ---: | ---: | ---: |
+| rewrites (excluding `guard_query` fetches) | 3,567 | 3,240 | 1,357 |
+| characters rewritten | 36,744,171 → 8,447,928 | 32,796,102 → 7,434,823 | 6,964,643 → 2,763,316 |
+| character cut | **−77.0%** | **−77.3%** | **−60.3%** |
+| characters not re-sent (rough tokens) | 28.3M (≈7.1M) | 25.4M (≈6.3M) | 4.2M (≈1.1M) |
+| `guard_query` fetches | 228 | 228 | 92 |
 
-Read those two numbers carefully:
+Top affected tools (all time, by characters saved; rewrites / original → visible / cut):
 
-- **−74.9%** is the character cut **only over the results this plugin actually rewrote**. It is not the bill:
+| tool | rewrites | characters | cut |
+| --- | ---: | --- | ---: |
+| `mcp__local-proxy__proxy_run` | 134 | 12,378,357 → 548,303 | **−95.6%** |
+| `pwsh` | 2,994 | 15,960,461 → 6,489,779 | **−59.3%** |
+| `cordis_inspect_query` | 86 | 2,710,796 → 113,664 | **−95.8%** |
+| `grep` | 131 | 1,796,396 → 623,689 | **−65.3%** |
+| `plugin_manager` | 44 | 687,440 → 30,691 | **−95.5%** |
+| `cordis_inspect` | 11 | 702,979 → 57,432 | **−91.8%** |
+| `team_task_list` | 31 | 735,745 → 184,097 | **−75.0%** |
+| `job_output` | 22 | 631,454 → 84,878 | **−86.6%** |
+
+Fetch kinds: `pattern` 83, `range` 84, `section` 48, `index` 11, `around` 2. Tokens are a rough chars ÷ 4 estimate; the real ratio depends on content.
+
+Read these numbers carefully:
+
+- **−77.0%** is the character cut **only over the results this plugin actually rewrote**. It is not the bill:
   small results, the system prompt, tool definitions and reasoning are outside the hook.
-- **−41.4%** is a bill-level model: earlier compaction (−31%) composed with this rule layer (−15% of the bill,
-  measured by replaying 1,518 real tool results), minus rework. It is a replay estimate, not an invoice.
+- A few rewrites get slightly longer (visible > original): 844 rows all time (838 in the last 30 days, 807 of them `pwsh` — mostly the rerun-closure handoff line and summary banners). They are already included in the net cut above.
+- **−41.4%** is the 2026-11-17 bill-level model: earlier compaction (−31%) composed with this rule layer (−15% of the bill,
+  measured by replaying 1,518 real tool results), minus rework (16 reruns, −0.13%), net −41.3%. It is a historical replay estimate, not an invoice, and not a post-0.8.0 measurement.
 - The Savings tab shows the same split: gross, suspected-rework deduction, net — so you can see when the
   plugin starts to hurt instead of help.
 - **Measured replay (in the tab).** Reads the real session logs and charges each rewrite once at the miss
