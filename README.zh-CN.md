@@ -95,6 +95,7 @@ dsh plugin add dsh-token-trim
 - 生效方式：本插件挂 `agent/pre-step`，一旦该会话的 `tokenMeter.measure()` 超过 `全局触发点 × (会话 ratio / 全局 ratio)`，就用 `compaction.compactRegion` 当场压一次再放行，带 per-session 冷却（默认 60s）。范围选取复用 `compaction-basic` 的口径（工具调用对不劈开）。
 - 入口：Settings / Savings 里的**按会话压缩**卡片（滑杆 + 应用 / 还原，`●` 标当前会话，行首显示会话标题，悬停看完整 id），或工具 `token_trim_sessions`（空参列出、`{sessionId, ratio}` 设置、`{sessionId, clear:true}` 还原）。
 - 标题来自宿主在 `~/.dsh/storages/session_projcache/sessions/` 里的会话缓存（只读），所以卡片里看到的是"插件开发与发布收尾验证"这种名字，不是一串 uuid。
+- 列表范围：列出**所有未归档会话**，按**工作区分组**（读宿主侧栏的数据源 `~/.dsh/storages/workspace.json`：`tables.workspaces`、`global.workspaceIds`、`global.archivedSessionIds`）。已归档会话一律隐藏（卡片头部显示「已隐藏 N 个已归档会话」）；既不在任何工作区也不在线的旧缓存孤儿不展示；刚打开、还没写进工作区表的在线会话按 workingDirectory 归组，归不进去的进「未分组」。`workspace.json` 读不到时退回旧行为（在线会话 + 已存覆盖，单组平铺）。
 - **只能提前，不能推迟**：设得比全局 ratio 更大不会让压缩更晚发生，因为 `compaction-basic` 自己的 pre-step 会先触发。
 - 运行时取值走 `agentPresets.serviceFor(agent, 'compaction')`——`compaction` 是挂在 agent preset 隔离组里的服务，profile 级插件 `inject` 不到它。
 
@@ -141,6 +142,7 @@ SWEEP_RATIOS=0.3,0.2,0.16 SWEEP_RETAIN=0.08 node scripts/sweep.mjs 588c5fb9
 - 文本静态（`interpolate: false`，`text()` 返回常量），不随步数/时间变化，**不会触发 in-history 的 system 更新**，因此不会重发或打断前缀缓存。
 - 失败开放：全局 section 注册被拒（如重名）时自动退到 per-agent 注册（同 `token-trim-index` 的退化路径）；`enabled: false` 或 `injectMode: none` 不注册任何东西。
 - 不改预设、不碰人设；`text` 可整段替换成你自己的约定。
+- 设置页可直接编辑：**设置 → 上下文窗口** 底部的「Token 效率约定」卡片，支持保存与恢复默认。自定义文本存在 `~/.dsh/token-trim/guidelines.json`，优先级：设置页自定义 > 配置里的 `text` > 内置默认。`guidelines-host` 只在文件签名（mtime+size）变化时才重读，平时仍是静态文本；保存后下一步生效，无需重启（当前会话会追加一次系统提示更新）。
 
 ```yaml
 - id: token-trim-guidelines

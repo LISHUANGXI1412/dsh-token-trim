@@ -16,6 +16,7 @@ const config = () => ({
   artifactDir: path.join(tmp, 'artifacts'),
   dryRun: true,
   caps: {},
+  guidelinesFile: path.join(tmp, 'guidelines.json'),
   gate: null,
 })
 
@@ -28,7 +29,7 @@ test('TokenTrimRemoteService 在 cordis 4.2 上能绑定 typert remote 并暴露
   assert.equal(service.typertRemote.serviceKey, 'tokenTrim')
   assert.equal(service.typertRemote.namespace, 'tokenTrim')
   const methods = remoteMethods(service).map((marker) => marker.exportName ?? marker.method)
-  for (const name of ['status', 'report', 'bill', 'replay', 'windowStatus', 'windowSave', 'sessions', 'sessionSet', 'sessionClear']) {
+  for (const name of ['status', 'report', 'bill', 'replay', 'windowStatus', 'windowSave', 'sessions', 'sessionSet', 'sessionClear', 'guidelinesStatus', 'guidelinesSave', 'guidelinesReset']) {
     assert.ok(methods.includes(name), `应暴露 tokenTrim/${name}`)
   }
 })
@@ -40,5 +41,47 @@ test('TokenTrimRemoteService 方法可调用（status / sessions）', () => {
   assert.equal(typeof status.manifest, 'string')
   assert.equal(status.dryRun, true)
   const sessions = service.sessions()
-  assert.deepEqual(sessions, { available: false, sessions: [] })
+  assert.deepEqual(sessions, { available: false, sessions: [], groups: [] })
+})
+
+test('TokenTrimRemoteService：sessions 透传工作区分组', () => {
+  const ctx = new Context()
+  const service = new TokenTrimRemoteService(ctx, {
+    ...config(),
+    gate: {
+      file: 'sessions.json',
+      listGroups: () => ({
+        grouped: true,
+        archivedHidden: 2,
+        groups: [{ id: 'w1', title: '甲', path: 'E:\\甲', sessions: [] }],
+        sessions: [],
+      }),
+    },
+  })
+  const result = service.sessions()
+  assert.equal(result.available, true)
+  assert.equal(result.file, 'sessions.json')
+  assert.equal(result.archivedHidden, 2)
+  assert.equal(result.groups[0].title, '甲')
+})
+
+test('TokenTrimRemoteService：约定读取 / 保存 / 恢复默认', () => {
+  const ctx = new Context()
+  const service = new TokenTrimRemoteService(ctx, config())
+  const initial = service.guidelinesStatus()
+  assert.equal(initial.available, true)
+  assert.equal(initial.custom, false)
+  assert.equal(initial.text, initial.defaultText)
+
+  const saved = service.guidelinesSave('## 自定义\n- 一行')
+  assert.equal(saved.saved, true)
+  assert.equal(saved.custom, true)
+  assert.equal(saved.text, '## 自定义\n- 一行')
+  assert.equal(service.guidelinesStatus().text, '## 自定义\n- 一行')
+
+  assert.throws(() => service.guidelinesSave(123), /字符串/)
+
+  const reset = service.guidelinesReset()
+  assert.equal(reset.custom, false)
+  assert.equal(reset.text, reset.defaultText)
 })

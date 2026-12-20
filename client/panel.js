@@ -129,7 +129,10 @@ window.__ModuleLoader__.load({
       sessLive: 'live',
       sessApply: 'Apply',
       sessClear: 'Reset',
-      sessNone: 'No sessions yet. Open a session and its id appears here.',
+      sessNone: 'No unarchived sessions yet. Open a session and it appears here.',
+      sessArchived: '{n} archived sessions hidden',
+      sessUngrouped: 'Ungrouped',
+      sessCount: 'sessions',
       sessNow: 'now',
       sessLast: 'last',
       sessStale: 'above global — no effect',
@@ -143,6 +146,19 @@ window.__ModuleLoader__.load({
       winLoading: 'Loading…',
       winUnavailable: 'Not available',
       winShadowed: 'context-kit also active',
+    })
+    Object.assign(EN, {
+      guidTitle: 'Token efficiency guidelines',
+      guidHint: 'A static section injected into the system prompt (token-trim:guidelines). Saving writes to disk and applies from the next step — no restart. Each edit appends a system-prompt update to the live session.',
+      guidDefault: 'built-in default',
+      guidCustom: 'custom',
+      guidSave: 'Save',
+      guidSaved: 'Saved. Applies from the next step.',
+      guidReset: 'Restore default',
+      guidResetDone: 'Restored to the built-in default.',
+      guidChars: 'chars',
+      guidLoading: 'Loading…',
+      guidTooLong: 'Too long',
     })
     Object.assign(ZH, {
       winTitle: '上下文窗口',
@@ -158,7 +174,10 @@ window.__ModuleLoader__.load({
       sessLive: '在线',
       sessApply: '应用',
       sessClear: '还原',
-      sessNone: '还没有会话。打开一个会话后，它的 id 会出现在这里。',
+      sessNone: '还没有未归档的会话。打开一个会话后，它会出现在这里。',
+      sessArchived: '已隐藏 {n} 个已归档会话',
+      sessUngrouped: '未分组',
+      sessCount: '个会话',
       sessNow: '当前',
       sessLast: '最近',
       sessStale: '高于全局，不生效',
@@ -172,6 +191,19 @@ window.__ModuleLoader__.load({
       winLoading: '读取中…',
       winUnavailable: '不可用',
       winShadowed: 'context-kit 也在运行',
+    })
+    Object.assign(ZH, {
+      guidTitle: 'Token 效率约定',
+      guidHint: '作为静态小节注入系统提示（token-trim:guidelines）。保存即写盘，下一步生效，无需重启；改写后当前会话会追加一次系统提示更新。',
+      guidDefault: '内置默认',
+      guidCustom: '自定义',
+      guidSave: '保存',
+      guidSaved: '已保存，下一步生效。',
+      guidReset: '恢复默认',
+      guidResetDone: '已恢复内置默认。',
+      guidChars: '字',
+      guidLoading: '读取中…',
+      guidTooLong: '超出上限',
     })
 
     const CSS = [
@@ -191,7 +223,14 @@ window.__ModuleLoader__.load({
       '.tg_btn { border: 1px solid rgba(127,127,127,.35); background: transparent; color: inherit; border-radius: 8px; padding: 4px 10px; cursor: pointer; font-size: 12px; }',
       '.tg_btn:disabled { opacity: .5; cursor: default; }',
       '.tg_slider { flex: 1; min-width: 180px; accent-color: rgba(37,99,235,.9); }',
+      '.tg_area { width: 100%; min-height: 212px; resize: vertical; box-sizing: border-box; border: 1px solid rgba(127,127,127,.32); border-radius: 8px; padding: 9px 11px; font-family: inherit; font-size: 12.5px; line-height: 1.7; color: inherit; background: rgba(127,127,127,.06); outline: none; }',
+      '.tg_area:focus { border-color: rgba(37,99,235,.6); }',
       '.tg_lab { min-width: 88px; font-size: 12px; opacity: .85; }',
+      '.tg_group { display: flex; flex-direction: column; gap: 8px; }',
+      '.tg_group + .tg_group { padding-top: 10px; border-top: 1px solid rgba(127,127,127,.16); }',
+      '.tg_grouphead { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }',
+      '.tg_grouphead strong { font-size: 12.5px; }',
+      '.tg_grouppath { font-size: 11px; opacity: .45; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 340px; }',
     '.tg_sessname { max-width: 260px; min-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }',
       '.tg_big { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }',
       '.tg_meta { font-size: 11px; opacity: .65; }',
@@ -318,6 +357,9 @@ window.__ModuleLoader__.load({
         sessions: () => call('sessions', {}),
         sessionSet: (input) => call('sessionSet', input || {}),
         sessionClear: (input) => call('sessionClear', input || {}),
+        guidelinesStatus: () => call('guidelinesStatus', {}),
+        guidelinesSave: (text) => call('guidelinesSave', { text: text }),
+        guidelinesReset: () => call('guidelinesReset', {}),
       }
     }
 
@@ -430,7 +472,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'tg_meta' }, winMsg || t('winHint'))))
     }
 
-    // 按会话压缩阈值：列出在线会话 + 已存覆盖，可单独调、可还原成全局。
+    // 按会话压缩阈值：所有未归档会话按工作区分组列出，可单独调、可还原成全局。
     function SessionCard(props) {
       const t = props.t
       const api = props.api
@@ -449,6 +491,11 @@ window.__ModuleLoader__.load({
 
       if (!data || data.available === false) return null
       const sessions = data.sessions || []
+      const groups = data.groups && data.groups.length
+        ? data.groups
+        : (sessions.length ? [{ id: '', title: null, path: '', sessions: sessions }] : [])
+      const shownGroups = groups.filter(function (group) { return (group.sessions || []).length > 0 })
+      const archivedHidden = Number(data.archivedHidden) || 0
       const edit = function (row) {
         setBusy(row.sessionId)
         setMsg('')
@@ -465,25 +512,18 @@ window.__ModuleLoader__.load({
           .catch(function (cause) { setMsg(String((cause && cause.message) || cause)) })
           .then(function () { setBusy('') })
       }
-
-      return h('div', { className: 'tg_card' },
-        h('div', { className: 'tg_cardhead' },
-          h('strong', null, t('sessTitle')),
-          data.file ? h('span', { className: 'tg_meta' }, data.file) : null),
-        h('p', { className: 'tg_meta' }, t('sessHint')),
-        sessions.length === 0 ? h('div', { className: 'tg_meta' }, t('sessNone')) : null,
-        sessions.map(function (row) {
-          // 单行渲染出错只降级这一行：整卡片白屏比少一行严重得多（0.7.0 踩过一次）。
-          const wrap = function (fn) {
-            try {
-              return fn()
-            } catch (cause) {
-              return h('div', { key: row.sessionId, className: 'tg_row tg_err' },
-                h('span', { className: 'tg_sessname' }, String(row.sessionId).slice(-8)),
-                h('span', { className: 'tg_err' }, String((cause && cause.message) || cause)))
-            }
+      const renderRow = function (row) {
+        // 单行渲染出错只降级这一行：整卡片白屏比少一行严重得多（0.7.0 踩过一次）。
+        const wrap = function (fn) {
+          try {
+            return fn()
+          } catch (cause) {
+            return h('div', { key: row.sessionId, className: 'tg_row tg_err' },
+              h('span', { className: 'tg_sessname' }, String(row.sessionId).slice(-8)),
+              h('span', { className: 'tg_err' }, String((cause && cause.message) || cause)))
           }
-          return wrap(function () {
+        }
+        return wrap(function () {
           const globalRatio = Number(row.globalRatio) > 0 ? Number(row.globalRatio) : 0.4
           // 只能提前：超过全局阈值就没有意义（compaction-basic 自己的 pre-step 会先压），
           // 所以滑杆上限就是全局值，别留一个拖了也不生效的区间。
@@ -516,10 +556,104 @@ window.__ModuleLoader__.load({
             h('span', { className: 'tg_meta' }, row.lastAction === 'compacted' ? t('sessLast') + ' ✓ ' + (row.lastReason || '') : (row.lastReason || '')),
             h('button', { className: 'tg_btn', type: 'button', disabled: busy === row.sessionId, onClick: function () { edit(row) } }, t('sessApply')),
             h('button', { className: 'tg_btn', type: 'button', disabled: busy === row.sessionId, onClick: function () { reset(row) } }, t('sessClear')))
-          })
+        })
+      }
+
+      return h('div', { className: 'tg_card' },
+        h('div', { className: 'tg_cardhead' },
+          h('strong', null, t('sessTitle')),
+          data.file ? h('span', { className: 'tg_meta' }, data.file) : null,
+          archivedHidden ? h('span', { className: 'tg_chip' }, String(t('sessArchived')).replace('{n}', String(archivedHidden))) : null,
+          sessions.length ? h('span', { className: 'tg_meta' }, String(sessions.length) + ' ' + t('sessCount')) : null),
+        h('p', { className: 'tg_meta' }, t('sessHint')),
+        sessions.length === 0 ? h('div', { className: 'tg_meta' }, t('sessNone')) : null,
+        shownGroups.map(function (group, index) {
+          const titled = Boolean(group.title) || (group.ungrouped && Boolean(data.grouped)) || Boolean(data.grouped) || shownGroups.length > 1
+          return h('div', { key: group.id || ('group-' + index), className: 'tg_group' },
+            titled
+              ? h('div', { className: 'tg_grouphead' },
+                  h('strong', null, group.title || t('sessUngrouped')),
+                  group.path ? h('span', { className: 'tg_grouppath', title: group.path }, group.path) : null,
+                  h('span', { className: 'tg_meta' }, String(group.sessions.length) + ' ' + t('sessCount')))
+              : null,
+            group.sessions.map(renderRow))
         }),
         msg ? h('div', { className: 'tg_meta' }, msg) : null,
         data.error ? h('div', { className: 'tg_err' }, String(data.error)) : null)
+    }
+
+    // Token 效率约定：编辑注入 system prompt 的静态小节文本（存 ~/.dsh/token-trim/guidelines.json）。
+    function GuidelinesCard(props) {
+      const t = props.t
+      const api = props.api
+      const [info, setInfo] = React.useState(null)
+      const [draft, setDraft] = React.useState('')
+      const [dirty, setDirty] = React.useState(false)
+      const [busy, setBusy] = React.useState(false)
+      const [msg, setMsg] = React.useState('')
+      const [err, setErr] = React.useState('')
+
+      const adopt = function (value) {
+        if (!value || value.unavailable) { setInfo({ unavailable: true }); return }
+        setInfo(value)
+        setDraft(typeof value.text === 'string' ? value.text : '')
+        setDirty(false)
+      }
+      React.useEffect(function () {
+        api.guidelinesStatus()
+          .then(adopt)
+          .catch(function (cause) {
+            setInfo({ unavailable: true })
+            setErr(String((cause && cause.message) || cause))
+          })
+      }, [api])
+
+      if (!info) return h('div', { className: 'tg_meta' }, t('guidLoading'))
+      if (info.unavailable) return null
+
+      const limit = Number(info.maxChars) || 8000
+      const count = draft.trim().length
+      const over = count > limit
+      const defaultText = String(info.defaultText || '').trim()
+      const sameAsCurrent = draft.trim() === String(info.text || '').trim()
+      const resetNeeded = Boolean(info.custom) || draft.trim() !== defaultText
+
+      const run = function (promise, done) {
+        setBusy(true)
+        setMsg('')
+        setErr('')
+        return promise
+          .then(function (value) { adopt(value); setMsg(t(done)) })
+          .catch(function (cause) { setErr(String((cause && cause.message) || cause)) })
+          .then(function () { setBusy(false) })
+      }
+      const save = function () { return run(api.guidelinesSave(draft), 'guidSaved') }
+      const reset = function () { return run(api.guidelinesReset(), 'guidResetDone') }
+
+      return h('div', { className: 'tg_card' },
+        h('div', { className: 'tg_cardhead' },
+          h('strong', null, t('guidTitle')),
+          h('span', { className: 'tg_chip' }, info.custom ? t('guidCustom') : t('guidDefault')),
+          h('span', { className: 'tg_meta' }, count + ' / ' + limit + ' ' + t('guidChars'))),
+        h('p', { className: 'tg_meta' }, t('guidHint')),
+        h('textarea', {
+          className: 'tg_area',
+          value: draft,
+          spellCheck: false,
+          onChange: function (event) {
+            setDraft(event.target.value)
+            setDirty(true)
+            setMsg('')
+            setErr('')
+          },
+        }),
+        h('div', { className: 'tg_row' },
+          h('button', { className: 'tg_btn', type: 'button', disabled: busy || over || !dirty || sameAsCurrent, onClick: save },
+            busy ? t('busy') : t('guidSave')),
+          h('button', { className: 'tg_btn', type: 'button', disabled: busy || !resetNeeded, onClick: reset }, t('guidReset')),
+          over ? h('span', { className: 'tg_warn' }, t('guidTooLong') + ' · ' + count + ' / ' + limit) : null,
+          !over && msg ? h('span', { className: 'tg_meta' }, msg) : null,
+          err ? h('span', { className: 'tg_err' }, err) : null))
     }
 
     // Settings 里的独立小节（原先属于 dsh-context-kit 的 settings.section）。
@@ -529,7 +663,8 @@ window.__ModuleLoader__.load({
           h('h2', null, props.t('winTitle')),
           h('p', null, props.t('winHint'))),
         WindowCard({ t: props.t, api: props.api }),
-        SessionCard({ t: props.t, api: props.api, sessionId: props.sessionId || '' }))
+        SessionCard({ t: props.t, api: props.api, sessionId: props.sessionId || '' }),
+        GuidelinesCard({ t: props.t, api: props.api }))
     }
 
     function Panel(props) {

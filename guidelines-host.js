@@ -11,19 +11,18 @@
 //   2. 失败开放：全局 section 注册被拒（如重名）时退到 per-agent 注册（同 index-host），
 //      任何异常都不阻断会话。
 //   3. 可关可换：enabled:false 或 injectMode:'none' 不注册；text 可整段替换内置约定。
+//   4. 设置页可编辑：文本存 ~/.dsh/token-trim/guidelines.json（lib/guidelines-store.cjs），
+//      签名（mtime+size）变化时才重读 → 平时仍是静态文本，保存后下一步生效、无需重启。
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const Store = require('./lib/guidelines-store.cjs')
+
 export const name = 'dsh-token-trim-guidelines'
 
 export const inject = ['systemPrompt']
 
-export const DEFAULT_RULES = [
-  '## Token 效率约定',
-  '- 结论先行；不复述代码、不贴整文件、不复述已读内容；改动只给摘要和验证结果。',
-  '- 独立工具调用尽量一次并行发出，合并命令；不做无意义的多轮试探。',
-  '- 读文件优先 grep/glob/offset/limit 或 guard_query，不整读大文件；写文件优先局部编辑，批量生成交给脚本。',
-  '- 只做任务要求的验证，跑最小相关测试，不重复跑同一验证；报错先定位再改。',
-  '- 不主动写额外文档、长报告或背景解释，除非用户明确要求。',
-  '- 长任务步数较多时提醒用户分阶段或开新会话。',
-].join('\n')
+export const DEFAULT_RULES = Store.DEFAULT_RULES
 
 const DEFAULTS = {
   enabled: true,
@@ -32,6 +31,7 @@ const DEFAULTS = {
   // 在部署人设后缀（10200）之后、上下文索引（10500）之前
   sectionOrder: 10400,
   text: DEFAULT_RULES,
+  guidelinesFile: '',
 }
 
 function pickInt(value, fallback, min, max) {
@@ -49,6 +49,7 @@ function normalizeConfig(config = {}) {
     sectionName: typeof cfg.sectionName === 'string' && cfg.sectionName ? cfg.sectionName : DEFAULTS.sectionName,
     sectionOrder: pickInt(cfg.sectionOrder, DEFAULTS.sectionOrder, -10000, 20000),
     text: custom || DEFAULTS.text,
+    guidelinesFile: typeof cfg.guidelinesFile === 'string' && cfg.guidelinesFile.trim() ? cfg.guidelinesFile.trim() : '',
   }
 }
 
@@ -74,6 +75,21 @@ export function apply(ctx, config = {}) {
   const sections = new Map()
   const state = { injection: 'none' }
 
+  // 约定文本：设置页保存的自定义（store 文件）优先，其次 cordis 配置里的 text，最后内置默认。
+  const storeFile = cfg.guidelinesFile || undefined
+  const initial = Store.read(storeFile)
+  let currentText = initial.custom ? initial.text : cfg.text
+  let fileSig = Store.signature(storeFile)
+  const text = () => {
+    const nextSig = Store.signature(storeFile)
+    if (nextSig !== fileSig) {
+      fileSig = nextSig
+      const saved = Store.read(storeFile)
+      currentText = saved.custom ? saved.text : cfg.text
+    }
+    return currentText
+  }
+
   const on = (event, handler) => {
     try {
       if (typeof ctx?.on === 'function') ctx.on(event, handler)
@@ -89,7 +105,7 @@ export function apply(ctx, config = {}) {
       name: cfg.sectionName,
       order: cfg.sectionOrder,
       interpolate: false,
-      text: () => cfg.text,
+      text,
     }
     const systemPrompt = resolveSystemPrompt(ctx)
     if (systemPrompt && typeof systemPrompt.section === 'function') {
@@ -143,10 +159,10 @@ export function apply(ctx, config = {}) {
 
   const api = {
     get text() {
-      return cfg.text
+      return text()
     },
     get stats() {
-      return { injection: state.injection, chars: cfg.text.length }
+      return { injection: state.injection, chars: text().length, custom: Store.read(storeFile).custom }
     },
   }
   try {

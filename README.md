@@ -88,6 +88,7 @@ One global threshold treats every session the same, but a long task with big pas
 - How it fires: the plugin hooks `agent/pre-step`; when that session's `tokenMeter.measure()` exceeds `global trigger × (session ratio / global ratio)`, it compacts once via `compaction.compactRegion` before the step continues, with a per-session cooldown (60s). Range selection reuses `compaction-basic`'s rules so tool-call pairs are never split.
 - Entry points: the **Per-session compaction** card in Settings / Savings (slider + apply / reset, `●` marks the current session, each row shows the session title with the id on hover), or the `token_trim_sessions` tool (no args = list, `{sessionId, ratio}` = set, `{sessionId, clear:true}` = reset).
 - Titles come from the host's session cache under `~/.dsh/storages/session_projcache/sessions/` (read-only), so rows read like a real conversation title instead of a uuid.
+- Scope of the list: **all unarchived sessions, grouped by workspace**, read from the sidebar's own source `~/.dsh/storages/workspace.json` (`tables.workspaces`, `global.workspaceIds`, `global.archivedSessionIds`). Archived sessions are always hidden (the card header shows "N archived sessions hidden"); stale cache orphans that are neither in a workspace nor live are omitted; a live session not yet written into the workspace table is placed by its working directory, otherwise under "Ungrouped". If `workspace.json` is missing, it falls back to the old behaviour (live + overridden sessions, one flat group).
 - **Earlier only, never later**: a ratio above the global one does not postpone compaction — `compaction-basic`'s own pre-step fires first.
 - At runtime the service is resolved through `agentPresets.serviceFor(agent, 'compaction')`: `compaction` lives inside the agent-preset isolated group, so a profile-level plugin cannot `inject` it.
 
@@ -134,6 +135,7 @@ Every mechanism above trims **input**, but the real ledger (`session_projcache`)
 - The text is static (`interpolate: false`; `text()` returns a constant), so it never changes with step or time and **never triggers an in-history system update** or breaks the prefix cache.
 - Fails open: if the global section is rejected (e.g. duplicate name) it falls back to per-agent registration like `token-trim-index`; `enabled: false` or `injectMode: none` registers nothing.
 - Leaves presets and personas untouched; `text` replaces the built-in rules wholesale.
+- Editable in the settings UI: the **Token efficiency guidelines** card at the bottom of **Settings → Context window** lets you edit, save and restore the default. Custom text lives in `~/.dsh/token-trim/guidelines.json`; precedence: settings custom > `text` in config > built-in default. `guidelines-host` re-reads the file only when its signature (mtime+size) changes, so the text stays static between edits; saving applies from the next step without a restart (the live session gets one system-prompt update).
 
 ```yaml
 - id: token-trim-guidelines

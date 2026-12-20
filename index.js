@@ -112,6 +112,8 @@ const DEFAULTS = {
   sessionCooldownMs: 60000,
   artifactDir: path.join(BASE, 'artifacts'),
   manifest: path.join(BASE, 'manifest.jsonl'),
+  // Token 效率约定的自定义文本（设置页编辑；guidelines-host 按同一路径读取）
+  guidelinesFile: path.join(BASE, 'guidelines.json'),
 }
 
 function contentText(result) {
@@ -572,6 +574,7 @@ export function apply(ctx, config = {}) {
           dryRun: cfg.dryRun,
           caps: cfg.caps,
           profileDir: cfg.profileDir,
+          guidelinesFile: cfg.guidelinesFile,
           gate,
         })
         logInit('remote service registered (tokenTrim)')
