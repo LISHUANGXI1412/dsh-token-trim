@@ -654,6 +654,22 @@ test('上下文窗口：saveKnobs 原子写回并保留 .bak', async () => {
   assert.equal(fs.readdirSync(dir).filter((f) => f.includes('.tmp-')).length, 0, '不应残留临时文件')
 })
 
+test('上下文窗口：profile 定位按启用插件的 profile，不硬回退到 clean', async () => {
+  const home = path.join(tmp, 'dsh-home')
+  const writeProfile = (name, bundles) => {
+    const dir = path.join(home, 'profiles', name)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ dsh: { profile: { bundles } } }), 'utf8')
+  }
+  writeProfile('clean', ['@deepseek-ai/dsh-base'])
+  writeProfile('desktop', ['@deepseek-ai/dsh-base', 'dsh-token-trim'])
+  const resolved = winMod.resolveProfileDir({ env: { DSH_HOME: home }, argv: [], home })
+  assert.equal(resolved.dir, path.join(home, 'profiles', 'desktop'))
+  assert.equal(resolved.via, '启用本插件的 profile')
+  const explicit = winMod.resolveProfileDir({ config: { profile: 'clean' }, env: { DSH_HOME: home }, argv: [], home })
+  assert.equal(explicit.dir, path.join(home, 'profiles', 'clean'))
+})
+
 let passed = 0
 const failures = []
 for (const c of cases) {
