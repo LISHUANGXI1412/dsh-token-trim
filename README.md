@@ -27,9 +27,9 @@ Restart DSH. You get:
 | rule | applies to | behaviour |
 | --- | --- | --- |
 | **structural summary** | JSON-shaped results from `cordis_inspect_*`, `plugin_manager`, `grep`, `skill`, `list_agents`, CUA window dumps | keeps the shape (keys, counts, ids), replaces verbose bodies with pointers |
-| **salience keep** | every capped result | picks the middle-region lines that carry signal (errors, failing tests, stack frames, non-zero exit codes, `file:line`); log-heavy output automatically shifts budget to them |
-| **omitted-region index** | every capped result | the dropped ranges become ≤4 sections, each with line numbers, signal count and a representative line — and every dropped line is covered by some section |
-| **head/tail cap** | long text from `pwsh`, `job_output`, … | 42% head + 28% tail of the budget for sparse output; the rest goes to kept lines and the index |
+| **salience keep** | every capped result | picks the middle-region lines that are likely to matter: rule signals (errors, failing tests, stack frames, non-zero exit codes, `file:line`) plus, since 0.10.0, a tiny pure-JS line ranker (GBDT + MLP ensemble) trained to predict lines that get referenced again; log-heavy output automatically shifts budget to kept lines |
+| **omitted-region index** | every capped result | the dropped ranges become sections (≤4 in rule mode, ≤2 compact in learned mode), each with line numbers, signal count and a representative line — and every dropped line is covered by some section |
+| **head/tail cap** | long text from `pwsh`, `job_output`, … | rule mode: 42% head + 28% tail of the budget for sparse output; learned mode trims the anchors (7.5% / 5% sparse, 5% / 4% dense) so most of the budget goes to kept lines |
 | **repeat delta** | any tool in `deltaTools` | if the same tool+args runs again and the diff is < 60% of the full text, send only the diff |
 | **unchanged pointer** | same as above | sends `[unchanged · same as #N · M lines · first line … · artifact <id>]` — self-sufficient, no longer depends on `#N` still being in context |
 | **rerun closure** | same tool + same target file within 15 min | the new result carries one line: "the previous result was truncated, another N lines never entered context" |
@@ -148,6 +148,16 @@ Every mechanism above trims **input**, but the real ledger (`session_projcache`)
     # text: |             # optional: replace the built-in guidelines wholesale
 ```
 
+### Learned keep-line ranking (0.10.0)
+
+Rule salience knows what *looks* important; it cannot know which ordinary-looking line you will need again. 0.10.0 adds a small pure-JS line ranker that predicts exactly that — no LLM, no network, no sidecar service; the models are ~133 KB of JSON shipped inside `lib/`:
+
+- **What it scores.** Every eligible middle-region line (16–500 chars) gets 71 features: rule score and error/path regexes, line shape and punctuation, template frequency, indentation, unique-token stats, block-start, position in the result, and the calling tool. A GBDT (150 trees) and a small MLP (71 → 64 → 32 → 1, 8 random seeds averaged, int8-quantized weights) each output a probability; they are blended 50/50. Lines are picked greedily by probability per added character until the kept-line budget is full; picks within 2 lines of each other merge into one run so the gap lines come along free.
+- **Trained on real follow-ups.** Labels come from 510 truncated tool results in 103 real sessions: which lines were referenced or copied again in later steps (3,659 positive lines). Only derived per-line features and labels are used; raw session logs are not shipped. Invalid or missing model files fail open to the rule picker.
+- **Budget.** In learned mode the anchors shrink and most of the budget goes to kept lines: sparse 7.5% head / 5% tail / 61.1% kept lines, dense 5% / 4% / 66.8%. The omitted-region index is compacted to ≤2 segments with 40-character representative lines and a one-line fetch hint. The hard ceiling still applies: `cap × maxOverflow` (1.1) is enforced by bisecting the budget, and if no shrink fits the result falls back to plain head/tail truncation.
+- **Measured (2026-12-21).** Replay over 2,190 real capped results with the shipped code: average visible text **2,693 chars** vs **10,389** original (**−74.1%**), max visible/cap **1.100**, 0 results over 1.1×. On the 510 labeled results, kept rate of later-referenced lines: **37.3%** in rule mode (avg 2,500 chars) vs **79.1%** in learned mode with the shipped model (avg 2,749 chars). The 79.1% is optimistic because the shipped model was trained on those results; the 5-fold out-of-fold estimate for the same GBDT + 8-seed MLP blend is **71.6%** at avg 2,687 chars. Higher recall does not cut direct tokens — average output is set by the cap; it spends the same budget on lines that are more likely to be needed instead of on noise.
+- **Rollback.** Set `learnedSalience: false` to return to rule-based keep lines. Explicit `headRatio` / `tailRatio` / `critRatio` / `salienceMaxLines` / `coverageMaxSeg` in config override the learned defaults too.
+
 ## Measured on the author's machine
 
 As of 2026-12-20, from real sessions recorded in `~/.dsh/token-trim/manifest.jsonl` (not a benchmark script):
@@ -262,6 +272,7 @@ it saved, and that failure mode is not visible in a character-count replay.
   you need. Logs are capped, never summarized.
 - **Sending "unchanged" across agents** — a real bug, fixed by the agent key above.
 - **Model-based trimming (a local 4B).** Projected 3–6 points of bill for a resident 4B service; shelved.
+- **Pairwise / listwise objectives and softer neighbour labels for the ranker.** Both raised the 5-fold OOF number (a neighbour-label MLP blended with a pairwise GBDT reached 72.6% vs 71.6% at the same budget), but exported and replayed end-to-end with the shipped transform they scored 78.7% against 79.1% for the shipped ensemble, so the simpler one stayed.
 
 ## Configuration
 
@@ -277,6 +288,9 @@ Patch row `token-trim` in the DSH profile:
     capsDefault: 6000   # any tool not listed below
     maxFetches: 2
     salience: true          # keep-lines + omitted-region index; false = plain head/tail
+    learnedSalience: true   # rank middle lines with tiny pure-JS models (GBDT + MLP ensemble); false = rule-based only
+    # ratios below are the rule-mode defaults. Learned mode uses its own (head 7.5% / tail 5% / kept lines 61.1%,
+    # dense 5% / 4% / 66.8%); any of these keys set explicitly here overrides the defaults in both modes
     headRatio: 0.42
     tailRatio: 0.28
     critRatio: 0.22         # budget for kept signal lines

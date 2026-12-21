@@ -379,6 +379,18 @@ test('salience=false 时退回纯头尾截断（可回滚）', async (h3) => {
   assert.ok(out.includes('省略'), '仍应有省略提示')
 })
 
+test('learnedSalience=false 时回退规则重点行（可回滚）', async (h5) => {
+  const ls = []
+  for (let i = 1; i <= 1200; i += 1) {
+    ls.push(i === 600 ? 'ERROR: needle_rule_fallback at src/x.ts:42' : `noise ${i} ` + 'n'.repeat(30))
+  }
+  const r = await run(h5, { name: 'pwsh', callId: 'off2', arguments: '{"command":"r"}' }, text(ls.join('\n')))
+  const out = r.content[0].text
+  assert.ok(out.includes('[重点行'), '规则模式仍应有重点行区块')
+  assert.ok(/600: ERROR: needle_rule_fallback/.test(out), '规则模式应保留并标注错误行')
+  assert.ok(out.includes('[省略区索引'), '规则模式仍应有索引')
+})
+
 // ---------- 0.3.0：尾部横幅 / 自足指针 / 重跑闭环 ----------
 
 test('截断结果的最后一行有"不完整"横幅（模型的注意力在尾部）', async (h) => {
@@ -684,7 +696,9 @@ for (const c of cases) {
       ? { dryRun: true, manifest: path.join(tmp, 'manifest-dry.jsonl') }
       : c.name.startsWith('salience=false')
         ? { salience: false }
-        : c.name.startsWith('重跑闭环可关')
+        : c.name.startsWith('learnedSalience=false')
+          ? { learnedSalience: false }
+          : c.name.startsWith('重跑闭环可关')
           ? { rerunClosure: false }
           : c.name.startsWith('compactionPrompt=layered')
             ? { compactionPrompt: 'layered', manifest: path.join(tmp, 'cp-a', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-a', 'artifacts') }

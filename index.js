@@ -15,6 +15,7 @@ import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
 const T = require('./lib/transforms.cjs')
+const R = require('./lib/ranker.cjs')
 const CP = require('./lib/compaction-prompt.cjs')
 const { queryArtifact, fullArtifact, resolveId } = require('./lib/query.cjs')
 const CG = require('./lib/session-gate.cjs')
@@ -88,6 +89,8 @@ const DEFAULTS = {
   // 重点行保底 + 省略区索引（0.3.0）：中间区先按"信息价值"挑行保留，再给一份
   // 分段索引（行区间 + 命中数 + 代表行）。关闭则退回纯头尾截断。
   salience: true,
+  // 学习式重点行排序（lib/ranker.cjs，纯 JS GBDT + 小 MLP 集成）；false 回退规则挑选。
+  learnedSalience: true,
   headRatio: 0.42,
   tailRatio: 0.28,
   critRatio: 0.22,
@@ -649,13 +652,17 @@ export function apply(ctx, config = {}) {
         // 尾部还要拼横幅，先把它的长度从预算里扣掉，否则变换按 cap 收紧到 1.1×
         // 之后再加横幅，最终又会冒出去（实测 p99 1.22× 主要就是这么来的）。
         const bannerReserve = tailBanner('capped', id).length + 1
+        const learned = cfg.salience !== false && cfg.learnedSalience !== false && R.available
         const cap = T.capHeadTail(original, Math.max(200, capLimit - bannerReserve), id, {
           salience: cfg.salience !== false,
-          headRatio: cfg.headRatio,
-          tailRatio: cfg.tailRatio,
-          critRatio: cfg.critRatio,
-          maxLines: cfg.salienceMaxLines,
-          maxSeg: cfg.coverageMaxSeg,
+          learned,
+          tool: toolName,
+          // 未显式配置时由 transforms 按模式给默认预算（学习模式头尾更小、重点行更多）
+          headRatio: config.headRatio ?? (learned ? undefined : cfg.headRatio),
+          tailRatio: config.tailRatio ?? (learned ? undefined : cfg.tailRatio),
+          critRatio: config.critRatio ?? (learned ? undefined : cfg.critRatio),
+          maxLines: config.salienceMaxLines ?? (learned ? undefined : cfg.salienceMaxLines),
+          maxSeg: config.coverageMaxSeg ?? (learned ? undefined : cfg.coverageMaxSeg),
           maxOverflow: cfg.maxOverflow,
         })
         if (cap.capped) { base = cap.text; kind = 'capped'; capMap = cap.map ?? null }
