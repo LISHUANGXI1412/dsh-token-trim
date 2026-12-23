@@ -30,6 +30,7 @@
     "index-host.js",
     "guidelines-host.js",
     "lib/",
+    "!lib/compaction-thin.cjs",
     "client/",
     "locale/",
     "cordis.patch.yml",

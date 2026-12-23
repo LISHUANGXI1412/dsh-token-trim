@@ -165,6 +165,32 @@ SWEEP_RATIOS=0.3,0.2,0.16 SWEEP_RETAIN=0.08 node scripts/sweep.mjs 588c5fb9
 - **实测（2026-12-21）。** 用发布代码回放 2,190 条真实截断结果：平均可见 **2,693 字符**，原始平均 **10,389 字符**（**−74.1%**），可见/上限最大 **1.100**，超 1.1× 的结果 0 条。在 510 条有标注结果上，"后续被引用的行"保留率：规则模式 **37.3%**（平均 2,500 字符），学习模式用随包模型 **79.1%**（平均 2,749 字符）。79.1% 偏乐观，因为随包模型就是在这批结果上训练的；同一 GBDT + 8 种子 MLP 融合的 5 折 OOF 估计是 **71.6%**（平均 2,687 字符）。召回率更高并不会直接省 token——平均输出由 cap 决定；它只是把同样的预算花在更可能被用到的行上，而不是噪音上。
 - **可回滚。** 设 `learnedSalience: false` 回到规则重点行。配置里显式写 `headRatio` / `tailRatio` / `critRatio` / `salienceMaxLines` / `coverageMaxSeg` 时同样会覆盖学习模式默认值。
 
+### 压缩调用缓存对齐：镜像 reasoningEffort（0.11.0）
+
+官方的摘要调用本来就打算吃会话的 KV 前缀缓存：`compaction-basic` 发给模型的输入 = 系统头 + 被压区间（是主请求的严格前缀，已逐条核对 `shadowedSeqs[i] === surface[i+1]`），指令只追加在最后。但它调 `ctx.llm.stream` 时**漏传了 `reasoningEffort`**，`dsh-llm-deepseek` 的序列化器把它回落到 `connection.defaults.reasoningEffort ?? 'high'` 并写进请求体的 `output_config.effort`。于是：
+
+- 会话主请求的 effort 恰好是 `high`（DSH 默认）时，摘要请求与主请求形状一致 → 服务端直接复用前缀缓存，**命中 99.7–99.9%**，只有 250–800 token 的指令本身是新输入；
+- 会话以别的强度运行时（例如子代理大量用 `low`），主请求发 `'low'`、摘要请求发 `'high'`：前缀 token 一字不差，但缓存不跨请求形状复用 → 只撞到同形状摘要之间共享的 ~3K 静态 system 头，剩下 **~300K 全价重算**。账单里压缩调用约 97% 的输入未命中，主要就是这一类会话。
+
+全量日志扫描（43 个会话、178 次 `compaction/summary`）证实了这一点：主会话 `effort=high` 43 次里 41 次全命中（token 命中率 92.2%）；`effort=low` 17 次全部不命中（4.8%）。子代理同理：`high` 的 97.8%，`low` 的四个会话全是 1% 左右（3072）。同一会话 low→high 切换前后也复现（0.9–11% → 99.7%）。最直接的反证是一次被中止的同形摘要调用之后，9 小时后的摘要拿到了 295552/295798 的命中（只 miss 246 token）——前缀本身没有问题，卡的是请求形状。
+
+0.11.0 在 `llm/stream` 钩子里补上这个字段：
+
+- 记录每个 `sessionId` 最近一次**普通请求**（没有 `purpose` 的对话请求；`session-title` / `auto-review` 等辅助调用不记）的 `{provider, model, reasoningEffort}`（有界 Map，256 条，LRU 淘汰）；
+- 遇到 `purpose: 'compaction'`、`reasoningEffort` 缺省、且 provider/model 与会话一致的调用，把 `options.reasoningEffort` 补成会话主请求的值；只改这一个字段，消息、工具、指令一律不动，所以前缀缓存该命中还是命中；
+- 显式传了 `reasoningEffort`、会话没记录、路由不一致、请求对象被冻结时都不动（失败开放）；
+- 每次真正对齐在 `init.log` 写一行 `compaction effort aligned session=… effort=…`；`compactionEffortAlign: false` 可关闭。
+
+按缓存读约 1 折计，对齐后摘要输入 ~300K token 但 99%+ 按缓存读计费 ≈ **30K 全价当量/次**，且摘要器看的是完整原文，不改写被压内容也能把压缩输入成本压到原来的十分之一。缓存确实不在时（手动压缩隔很久、prune 改了前缀、切模型）会回到 300K 全价——扫描里 43 个 high 主会话只有 2 次属于这种情况。
+
+```yaml
+    compactionEffortAlign: true   # 把会话的 reasoningEffort 镜像到摘要调用（吃前缀缓存）
+```
+
+### 上下文索引按会话隔离（0.11.0）
+
+`[context index]` 段不再由进程级单例生成。每个会话有自己的文本、压缩计数与触碰路径列表；section 挂在该 agent 自己的 `systemPrompt` 上（与 `dsh-memory-local` 同写法），`session/created`、`compaction/*`、`tools/post-execute` 只更新所属会话。新建或压缩别的会话不会再改写正在运行的会话的系统提示（旧实现会把整份系统快照重发给所有活跃会话）；一个会话的索引只在自己会话开始、以及自己压缩之后变化。审计行增加 `session` 字段，`ctx.contextIndex.textFor(sessionId)` / `rebuild(reason, sessionId?)` 按会话操作。
+
 ## 在作者机器上的实测
 
 数据截至 2026-12-20，取自 `~/.dsh/token-trim/manifest.jsonl` 的真实会话记录（不是跑分脚本）：

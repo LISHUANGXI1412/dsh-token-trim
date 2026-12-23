@@ -551,6 +551,7 @@ test('compaction_prompt 工具是热开关：layered 后下一次压缩就用新
   assert.equal(typeof lastTools.guard_query.output?.render, 'function', 'guard_query 也应有 output.render')
   const initial = await tool.execute({})
   assert.ok(initial.includes('当前模式: default'), initial.slice(0, 160))
+  assert.deepEqual(tool.parameters.properties.mode.enum, ['layered', 'default'], '只提供 layered/default 两种模式')
   const set = await tool.execute({ mode: 'layered' })
   assert.ok(set.includes('当前模式: layered'), set.slice(0, 160))
   const options = compactionOptions()
@@ -588,6 +589,86 @@ test('压缩改写会在 init.log 留痕（压缩次数能对上改写次数）'
   opts2.purpose = 'chat'
   await stream(opts2, () => 'stream')
   assert.equal(fs.readFileSync(logFile, 'utf8').length, before, '非压缩请求不应写日志')
+})
+
+// ---------- 压缩调用缓存对齐：摘要请求缺省的 reasoningEffort 跟随会话主请求 ----------
+
+test('压缩调用 effort 对齐（layered）：同会话同路由才补，显式值/异路由/异会话/辅助请求都不动', async () => {
+  const stream = lastHandlers['llm/stream']
+  const next = () => 'stream'
+  // 普通会话请求（无 purpose）带 sessionId + reasoningEffort
+  await stream({ provider: 'p', model: 'm', sessionId: 'sess-1', reasoningEffort: 'low', messages: [] }, next)
+  // 辅助请求（有 purpose）不能污染记录的 route
+  await stream({ purpose: 'session-title', provider: 'p', model: 'm', sessionId: 'sess-1', reasoningEffort: 'high', messages: [] }, next)
+  // 同会话同路由：缺省 effort 补成 low，且 layered 指令照常替换
+  const comp = { ...compactionOptions(), sessionId: 'sess-1' }
+  await stream(comp, next)
+  assert.equal(comp.reasoningEffort, 'low', '应与会话主请求的 effort 对齐')
+  assert.ok(comp.messages[comp.messages.length - 1].content[0].text.includes('MUST-KEEP'), 'layered 指令仍替换')
+  // 显式传了 effort：尊重原值
+  const explicit = { ...compactionOptions(), sessionId: 'sess-1', reasoningEffort: 'high' }
+  await stream(explicit, next)
+  assert.equal(explicit.reasoningEffort, 'high', '显式 effort 不应被覆盖')
+  // 别的会话：没有记录，不动
+  const other = { ...compactionOptions(), sessionId: 'sess-2' }
+  await stream(other, next)
+  assert.equal(other.reasoningEffort, undefined, '未见过主请求的会话不应改')
+  // 同会话但换了 model：路由不一致，不动
+  await stream({ provider: 'p', model: 'm3', sessionId: 'sess-3', reasoningEffort: 'max', messages: [] }, next)
+  const diffModel = { ...compactionOptions(), sessionId: 'sess-3' }
+  await stream(diffModel, next)
+  assert.equal(diffModel.reasoningEffort, undefined, 'provider/model 不一致不应改')
+  // 主请求本身没带 reasoningEffort（用 adapter 默认）：摘要调用也保持缺省
+  await stream({ provider: 'p', model: 'm', sessionId: 'sess-4', messages: [] }, next)
+  const noEffort = { ...compactionOptions(), sessionId: 'sess-4' }
+  await stream(noEffort, next)
+  assert.equal(noEffort.reasoningEffort, undefined, '主请求缺省时无需对齐')
+  // init.log 留痕只记真正对齐的那一次
+  const log = fs.readFileSync(path.join(tmp, 'cp-i', 'init.log'), 'utf8')
+  assert.equal(log.split('compaction effort aligned').length - 1, 1, '对齐应留一行日志: ' + log.slice(-400))
+  assert.ok(log.includes('session=sess-1 effort=low'), '日志应写明会话与 effort')
+})
+
+test('压缩调用 effort 对齐（default）：原样保留指令，仅补 effort', async () => {
+  const stream = lastHandlers['llm/stream']
+  const next = () => 'stream'
+  await stream({ provider: 'p', model: 'm', sessionId: 'sess-d', reasoningEffort: 'max', messages: [] }, next)
+  const comp = { ...compactionOptions(), sessionId: 'sess-d' }
+  const before = comp.messages[comp.messages.length - 1].content[0].text
+  await stream(comp, next)
+  assert.equal(comp.reasoningEffort, 'max', 'default 模式也应补 effort')
+  assert.equal(comp.messages[comp.messages.length - 1].content[0].text, before, 'default 模式不应改指令')
+})
+
+test('已下线的 hybrid 残留（配置/热开关文件）回落到 default：不改指令、不抽稀，effort 照常对齐', async () => {
+  const stream = lastHandlers['llm/stream']
+  const tool = lastTools.compaction_prompt
+  // 配置里残留 compactionPrompt: 'hybrid'：工具读出来应是回落的 default
+  const cur = await tool.execute({})
+  assert.ok(cur.includes('当前模式: default'), cur.slice(0, 160))
+  // 热开关文件里残留 {"mode":"hybrid"}：同样忽略，且工具拒绝切到 hybrid
+  fs.writeFileSync(path.join(tmp, 'cp-k', 'compaction-prompt.json'), JSON.stringify({ mode: 'hybrid', at: 1 }), 'utf8')
+  const curFile = await tool.execute({})
+  assert.ok(curFile.includes('当前模式: default'), curFile.slice(0, 160))
+  const rejected = await tool.execute({ mode: 'hybrid' })
+  assert.ok(rejected.includes('当前模式: default'), rejected.slice(0, 160))
+  // 压缩请求：tools 保留（不抽稀）、指令原样、effort 照常对齐
+  await stream({ provider: 'p', model: 'm', sessionId: 'sess-h', reasoningEffort: 'low', messages: [] }, () => 'stream')
+  const comp = { ...compactionOptions(), sessionId: 'sess-h', tools: [{ name: 'read' }], toolHistory: { tools: [] } }
+  const before = comp.messages[comp.messages.length - 1].content[0].text
+  await stream(comp, () => 'stream')
+  assert.equal(comp.reasoningEffort, 'low', '回落后的 default 模式仍应对齐 effort')
+  assert.equal(comp.messages[comp.messages.length - 1].content[0].text, before, 'default 不应改指令')
+  assert.deepEqual(comp.tools, [{ name: 'read' }], '不再抽稀，tools 应保留')
+})
+
+test('压缩调用 effort 对齐（关闭）：compactionEffortAlign=false 时不改 effort', async () => {
+  const stream = lastHandlers['llm/stream']
+  await stream({ provider: 'p', model: 'm', sessionId: 'sess-o', reasoningEffort: 'low', messages: [] }, () => 'stream')
+  const comp = { ...compactionOptions(), sessionId: 'sess-o' }
+  await stream(comp, () => 'stream')
+  assert.equal(comp.reasoningEffort, undefined, '关闭后不应补 effort')
+  assert.ok(comp.messages[comp.messages.length - 1].content[0].text.includes('MUST-KEEP'), 'layered 指令仍替换')
 })
 
 test('可见长度硬上限：密集日志不再超出 cap 的 1.1 倍', async (h) => {
@@ -709,10 +790,18 @@ for (const c of cases) {
               : c.name.startsWith('compaction_prompt 工具')
                 ? { manifest: path.join(tmp, 'cp-c', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-c', 'artifacts') }
                 : c.name.startsWith('compactionPrompt=default')
-                  ? { manifest: path.join(tmp, 'cp-d', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-d', 'artifacts') }
+                  ? { compactionPrompt: 'default', manifest: path.join(tmp, 'cp-d', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-d', 'artifacts') }
                   : c.name.startsWith('压缩改写会在 init.log 留痕')
                     ? { compactionPrompt: 'layered', manifest: path.join(tmp, 'cp-e', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-e', 'artifacts') }
-                    : {})
+                    : c.name.startsWith('压缩调用 effort 对齐（layered）')
+                      ? { compactionPrompt: 'layered', manifest: path.join(tmp, 'cp-i', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-i', 'artifacts') }
+                      : c.name.startsWith('压缩调用 effort 对齐（default）')
+                        ? { compactionPrompt: 'default', manifest: path.join(tmp, 'cp-j', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-j', 'artifacts') }
+                        : c.name.startsWith('已下线的 hybrid 残留')
+                          ? { compactionPrompt: 'hybrid', manifest: path.join(tmp, 'cp-k', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-k', 'artifacts') }
+                          : c.name.startsWith('压缩调用 effort 对齐（关闭）')
+                            ? { compactionPrompt: 'layered', compactionEffortAlign: false, manifest: path.join(tmp, 'cp-l', 'manifest.jsonl'), artifactDir: path.join(tmp, 'cp-l', 'artifacts') }
+                            : {})
   lastTool = ctxObj.tool
   lastHandlers = ctxObj.handlers
   lastTools = ctxObj.tools

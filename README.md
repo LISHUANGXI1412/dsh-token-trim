@@ -158,6 +158,32 @@ Rule salience knows what *looks* important; it cannot know which ordinary-lookin
 - **Measured (2026-12-21).** Replay over 2,190 real capped results with the shipped code: average visible text **2,693 chars** vs **10,389** original (**−74.1%**), max visible/cap **1.100**, 0 results over 1.1×. On the 510 labeled results, kept rate of later-referenced lines: **37.3%** in rule mode (avg 2,500 chars) vs **79.1%** in learned mode with the shipped model (avg 2,749 chars). The 79.1% is optimistic because the shipped model was trained on those results; the 5-fold out-of-fold estimate for the same GBDT + 8-seed MLP blend is **71.6%** at avg 2,687 chars. Higher recall does not cut direct tokens — average output is set by the cap; it spends the same budget on lines that are more likely to be needed instead of on noise.
 - **Rollback.** Set `learnedSalience: false` to return to rule-based keep lines. Explicit `headRatio` / `tailRatio` / `critRatio` / `salienceMaxLines` / `coverageMaxSeg` in config override the learned defaults too.
 
+### Compaction cache alignment: mirror the conversation's reasoningEffort (0.11.0)
+
+The upstream summarization call is meant to reuse the conversation's KV prefix cache: `compaction-basic` sends the system head plus the compacted span (a strict prefix of the main request — verified node by node: `shadowedSeqs[i] === surface[i+1]`) and appends the directive at the very end. But when it calls `ctx.llm.stream` it **omits `reasoningEffort`**, so the `dsh-llm-deepseek` serializer falls back to `connection.defaults.reasoningEffort ?? 'high'` and writes that into the wire body's `output_config.effort`. Consequences:
+
+- When the conversation itself runs at `high` (the DSH default), the summary request has the same shape as the main request → the server reuses its prefix cache: **99.7–99.9% hit**, with only the 250–800 token directive as new input.
+- When the conversation runs at any other effort (sub-agents commonly use `low`), the main request sends `'low'` while the summary sends `'high'`: the prefix tokens are identical, but the KV cache does not match across request shapes → only the ~3K static system head shared among same-shape summaries hits, and the remaining **~300K tokens are recomputed at full price** (this is where the ~97% cache miss on compaction calls in the bill comes from).
+
+A full scan of session logs (43 sessions, 178 `compaction/summary` events) confirms it: main sessions at `effort=high` — 41 of 43 summaries fully cached (92.2% of tokens hit); at `effort=low` — 0 of 17 (4.8%). Sub-agents behave the same: 97.8% when `high`, ~1% (3072 tokens) for the four `low` sessions. The same switch shows up within a single session (0.9–11% at `low` → 99.7% at `high`). The clincher: after a same-shape summary call that was aborted mid-stream, a summary 9 hours later still hit 295552/295798 tokens (only 246 new) — the prefix is fine; the request shape was the blocker.
+
+0.11.0 fills in that field in the `llm/stream` hook:
+
+- Remembers, per `sessionId`, the `{provider, model, reasoningEffort}` of the most recent **ordinary** request (no `purpose`; auxiliary calls such as `session-title` / `auto-review` are ignored) — a bounded 256-entry LRU map;
+- On a `purpose: 'compaction'` call whose `reasoningEffort` is absent and whose provider/model match the conversation, sets `options.reasoningEffort` to the conversation's value. Only that field is touched — messages, tools and the directive stay byte-identical, so the prefix cache still hits;
+- Leaves the request alone when `reasoningEffort` was passed explicitly, when the session was never seen, when the route differs, or when options are frozen (fail-open);
+- Every real alignment appends `compaction effort aligned session=… effort=…` to `init.log`; set `compactionEffortAlign: false` to disable.
+
+With cache reads priced at ~1/10 of full input, the input stays at ~300K tokens but 99%+ of it bills at the cache-read rate ≈ **30K full-price-equivalent per call**, and the summarizer sees the untouched original. When the cache is truly cold (manual compaction long after the last request, prefix rewritten by the pruner, model switched) the call falls back to 300K at full price — in the scan that was 2 of 43 high-effort main sessions.
+
+```yaml
+    compactionEffortAlign: true   # mirror the conversation's reasoningEffort onto the summarization call (prefix-cache reuse)
+```
+
+### Per-session context index (0.11.0)
+
+The `[context index]` section is no longer built from one process-wide singleton. Each session keeps its own text, compaction counter and touched-path list; the section is attached to that agent's own `systemPrompt` (the same pattern `dsh-memory-local` uses), and `session/created`, `compaction/*` and `tools/post-execute` only update the session they belong to. Creating or compacting another session therefore no longer rewrites a running session's system prompt (which used to re-send the whole system snapshot to every active session). A session's index changes only at its own start and after its own compaction. Audit rows carry a `session` field, and `ctx.contextIndex.textFor(sessionId)` / `rebuild(reason, sessionId?)` address a single session.
+
 ## Measured on the author's machine
 
 As of 2026-12-20, from real sessions recorded in `~/.dsh/token-trim/manifest.jsonl` (not a benchmark script):

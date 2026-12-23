@@ -105,6 +105,9 @@ const DEFAULTS = {
   // 压缩摘要提示词：'default' = 原样放行；'layered' = 在 llm/stream 上把
   // "压缩指令"那条消息换成"先分档再写"的版本（不动 core，见 lib/compaction-prompt.cjs）
   compactionPrompt: 'default',
+  // 把会话主请求的 reasoningEffort 镜像到摘要调用，让摘要请求与主请求同形状、
+  // 复用会话的 KV 前缀缓存（compaction-basic 自己漏传此字段）。
+  compactionEffortAlign: true,
   // 每个 artifact 允许的"分次取回"次数；超过就直接给全文。
   // 依据：一次取回 = 一步 = 约 44 万 token 的上下文重发，取回 3 次以上净值转负。
   maxFetches: 2,
@@ -390,22 +393,49 @@ export function apply(ctx, config = {}) {
   // 开关放在 ~/.dsh/token-trim/compaction-prompt.json（可用 compaction_prompt 工具热切换），
   // 文件不存在时回落到配置里的 compactionPrompt。
   const modeFile = path.join(path.dirname(cfg.manifest), 'compaction-prompt.json')
+  const MODES = new Set(['layered', 'default'])
   const readPromptMode = () => {
     try {
       const s = JSON.parse(readFileSync(modeFile, 'utf8'))
-      if (s && (s.mode === 'layered' || s.mode === 'default')) return s.mode
+      if (s && MODES.has(s.mode)) return s.mode
     } catch {}
-    return cfg.compactionPrompt === 'layered' ? 'layered' : 'default'
+    // 文件里是未知模式（如已下线的 'hybrid'）时忽略，回落到配置/default
+    return MODES.has(cfg.compactionPrompt) ? cfg.compactionPrompt : 'default'
+  }
+  // 压缩调用缓存对齐：compaction-basic 调摘要时不传 reasoningEffort，adapter 回落到
+  // 默认 'high'。会话以别的强度运行时（如子代理常用 'low'），摘要请求体的
+  // output_config.effort 与主请求不一致，服务端 KV 前缀缓存不跨请求形状复用，整段重算。
+  // 这里记住每个会话最近一次普通（非 purpose）请求的 route，摘要调用缺省时补上。
+  const routeBySession = new Map()
+  const rememberConversationRoute = (options) => {
+    if (!options || options.purpose !== undefined) return
+    const sessionId = options.sessionId
+    if (typeof sessionId !== 'string' || typeof options.reasoningEffort !== 'string') return
+    if (routeBySession.has(sessionId)) routeBySession.delete(sessionId)
+    routeBySession.set(sessionId, { provider: options.provider, model: options.model, reasoningEffort: options.reasoningEffort })
+    if (routeBySession.size > 256) routeBySession.delete(routeBySession.keys().next().value)
+  }
+  const alignCompactionEffort = (options) => {
+    if (options.reasoningEffort !== undefined) return false
+    const seen = routeBySession.get(options.sessionId)
+    if (!seen || seen.provider !== options.provider || seen.model !== options.model) return false
+    try { options.reasoningEffort = seen.reasoningEffort } catch {}
+    if (options.reasoningEffort !== seen.reasoningEffort) return false
+    logInit(`compaction effort aligned session=${options.sessionId} effort=${seen.reasoningEffort}`)
+    return true
   }
   try {
     ctx.on('llm/stream', (options, next) => {
       try {
-        if (options && options.purpose === 'compaction' && readPromptMode() === 'layered') {
-          if (CP.rewriteCompactionInstruction(options)) {
+        if (options && options.purpose === 'compaction') {
+          if (cfg.compactionEffortAlign !== false) alignCompactionEffort(options)
+          if (readPromptMode() === 'layered' && CP.rewriteCompactionInstruction(options)) {
             // 每次真正改写都留痕：这样"压缩次数 vs 改写次数"能对上号，
             // 不必再根据摘要风格去猜 hook 有没有生效。
             logInit(`compaction instruction rewritten (layered) session=${options.sessionId ?? '?'} messages=${Array.isArray(options.messages) ? options.messages.length : '?'}`)
           }
+        } else {
+          rememberConversationRoute(options)
         }
       } catch {}
       return next()
@@ -424,6 +454,8 @@ export function apply(ctx, config = {}) {
       'Inspect or switch how compaction summarizes the conversation. mode="layered" replaces the compaction instruction ' +
       '(the final user message of the summarization request) with a tiered version: MUST-KEEP facts verbatim, ' +
       'CONDENSE reasoning, DROP repeated output. mode="default" restores the built-in instruction. ' +
+      'In both modes the compaction call also mirrors the conversation\'s reasoningEffort, which is what lets ' +
+      'the provider reuse the conversation\'s prefix cache. ' +
       'The switch is hot: it applies to the next compaction, no restart. Call with no mode to read the current setting.',
     parameters: {
       type: 'object',
@@ -437,7 +469,7 @@ export function apply(ctx, config = {}) {
     isConcurrencySafe: () => true,
     async execute(args) {
       const current = readPromptMode()
-      if (args?.mode === 'layered' || args?.mode === 'default') {
+      if (MODES.has(args?.mode)) {
         try {
           mkdirSync(path.dirname(modeFile), { recursive: true })
           writeFileSync(modeFile, JSON.stringify({ mode: args.mode, at: Date.now() }, null, 2), 'utf8')

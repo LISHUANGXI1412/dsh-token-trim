@@ -1,16 +1,22 @@
 // context-index — 压缩安全的上下文索引（Host 插件，零依赖）
 //
 // 目标：压缩（compaction）把历史换成摘要后，模型仍能"看见"指针——
-//   最近的 artifact（token-guard 落盘的全文）和最近触碰过的路径。
+//   最近的 artifact（token-trim 落盘的全文）和最近触碰过的路径。
 //
-// 更新节奏（2026-11-14 修正，依据 sp-index-api）：
+// 更新节奏（2026-11-14 修正；2026-12-23 改为按会话隔离）：
 //   deepseek-flash 的 systemPromptUpdate 是 "in-history"：system prompt 每变一次就
-//   append 一条新的 system 消息进历史，之后每个请求都要重发。因此**不做步数节流，
-//   也不每步重建**，只在事件点重建：
-//     - 会话开始（session/created、agent/created）→ reason 'start'
-//     - 每次压缩总结之后（session/event 里的 compaction/summary）→ reason 'compaction'
+//   append 一条新的 system 消息进历史，之后每个请求都要重发。因此必须同时满足：
+//     1) 会话内稳定：同一会话里索引文本只在"会话开始 / 该会话自己的压缩之后"变化，
+//        不随步数、工具执行变化（同值 → 投影零事件）；
+//     2) 会话间隔离：每个会话一份自己的 state（text/compactions/paths…），section 挂在
+//        agent 自己的 systemPrompt 上（同 dsh-memory-local 的写法）。旧实现用全局单例
+//        state + 全局 section，任何会话 session/created 的 rebuild 都会改写**所有活跃会话**
+//        的系统提示，导致整份快照重发。
+//   触发点：
+//     - 会话开始（session/created / agent/created 首次装配）→ reason 'start'
+//     - 该会话自己的压缩总结之后（session/event 里的 compaction/*）→ reason 'compaction'
 //     - 显式入口 ctx.contextIndex.rebuild('manual')
-//   text() 返回"当前状态字符串"；重建后字符串没变就丢掉（同值 → 投影零事件）。
+//   text() 返回该会话当前状态字符串；重建后字符串没变就丢掉（同值 → 投影零事件）。
 //   渲染头不带 step（A2）——step 每步都变，会让"同值"保护失效；step 只进审计。
 //
 // 其余原则：
@@ -30,7 +36,7 @@ const E = require('./lib/index/events.cjs')
 
 const DEFAULTS = {
   enabled: true,
-  // 'section' = 注册一个 system prompt section；'none' = 只记账不注入，用来观察成本。
+  // 'section' = 给每个 agent 的 system prompt 挂一个 section；'none' = 只记账不注入，用来观察成本。
   injectMode: 'section',
   sectionName: 'index:index-page',
   // 必须 > DEPLOYMENT_PERSONA_SUFFIX(10200)，才是最后一个 section（A1：上界不能夹掉它）
@@ -76,49 +82,22 @@ function normalizeConfig(config = {}) {
   }
 }
 
-// 防御式取值：正常组合里 inject 已保证 systemPrompt 存在，这里只兜宿主未注入的异常态
-function resolveSystemPrompt(ctx) {
-  try {
-    if (typeof ctx?.get === 'function') {
-      const viaGet = ctx.get('systemPrompt')
-      if (viaGet) return viaGet
-    }
-  } catch {}
-  try {
-    return ctx?.systemPrompt ?? null
-  } catch {
-    return null
-  }
-}
-
 export const name = 'dsh-token-trim-index'
-// systemPrompt 是**硬依赖**（见下面的 inject）：宿主没有该服务时本插件整体不加载。
-// installInjection 里的 per-agent 分支只兜“全局 section 注册失败（如重名/权限）”，不是缺服务。
-export const inject = ['tools', 'systemPrompt']
+// 注意：不再 inject 'systemPrompt'——section 挂在每个 agent 自己的 systemPrompt 上
+// （agent.ctx.systemPrompt / agent.ctx.get('systemPrompt')），与 dsh-memory-local 相同；
+// 宿主没有该 scoped 服务时本插件只是不注入（fail-open），不影响工具与 agent。
+export const inject = ['tools']
 
 export function apply(ctx, config = {}) {
   const cfg = normalizeConfig(config)
   if (!cfg.enabled) return
 
-  // 路径：最近使用在前（索引即输出顺序）
-  const paths = []
-  const pathKeys = new Map()
-  const sections = new Map()
+  // 每个会话一份 state；agent 与 session 一一对应（子 agent 也有自己的会话）
+  const states = new Map() // sessionId -> state
+  const agentSessions = new Map() // agentId -> sessionId
+  const sectionDisposers = new Map() // agentId -> dispose
 
-  const state = {
-    text: '', // 当前对外文本；只在重建后改变，且"同值不更新"
-    step: 0,
-    compactions: 0,
-    reason: '',
-    rebuiltAt: 0,
-    // 实际走了哪条注入路径：'global' | 'agent' | 'none'（写进审计，便于诊断）
-    injection: 'none',
-  }
   const stats = { rebuilds: 0, unchanged: 0, audits: 0, recordedPaths: 0 }
-  const seenCompactions = new Set()
-  const startedCompactions = new Set()
-  const seenSummaries = new Set()
-  let sawSessionEvent = false
   let artifactCache = { key: null, value: [] }
   let auditChain = Promise.resolve()
 
@@ -128,32 +107,78 @@ export function apply(ctx, config = {}) {
     } catch {}
   }
 
+  const resolveSessionId = (session) => {
+    try {
+      return typeof session?.id === 'string' ? session.id : ''
+    } catch {
+      return ''
+    }
+  }
+
+  const sessionIdOfAgent = (agent) => {
+    try {
+      if (!agent) return ''
+      const direct = agent.session?.id
+      if (typeof direct === 'string' && direct) return direct
+      if (typeof agent.id === 'string' && agent.id) return agentSessions.get(agent.id) || ''
+      return ''
+    } catch {
+      return ''
+    }
+  }
+
+  const createState = (sessionId) => ({
+    sessionId,
+    text: '', // 本会话当前对外文本；只在重建后改变，且"同值不更新"
+    step: 0,
+    compactions: 0,
+    reason: '',
+    rebuiltAt: 0,
+    // 实际走了哪条注入路径：'agent' | 'none'（写进审计，便于诊断）
+    injection: 'agent',
+    paths: [], // 本会话触碰过的路径（最近使用在前）；不跨会话共享
+    pathKeys: new Map(),
+    seenCompactions: new Set(),
+    startedCompactions: new Set(),
+    seenSummaries: new Set(),
+    sawSessionEvent: false,
+  })
+
+  const stateFor = (sessionId) => {
+    let st = states.get(sessionId)
+    if (!st) {
+      st = createState(sessionId)
+      states.set(sessionId, st)
+    }
+    return st
+  }
+
   // ---- 数据来源 1：路径（只更新内存，不重建文本） -------------------------
 
-  const touchPath = (raw) => {
+  const touchPath = (st, raw) => {
     try {
       const abs = S.normalizePath(raw, { cwd: cfg.cwd, workspaceRoot: cfg.workspaceRoot })
       if (!abs) return
       const key = abs.toLowerCase()
-      const existing = pathKeys.get(key)
+      const existing = st.pathKeys.get(key)
       if (existing === 0) return // 已在最前
-      if (existing !== undefined) paths.splice(existing, 1)
-      paths.unshift(abs)
-      if (paths.length > cfg.maxTrackedPaths) paths.length = cfg.maxTrackedPaths
-      pathKeys.clear()
-      for (let i = 0; i < paths.length; i += 1) pathKeys.set(paths[i].toLowerCase(), i)
+      if (existing !== undefined) st.paths.splice(existing, 1)
+      st.paths.unshift(abs)
+      if (st.paths.length > cfg.maxTrackedPaths) st.paths.length = cfg.maxTrackedPaths
+      st.pathKeys.clear()
+      for (let i = 0; i < st.paths.length; i += 1) st.pathKeys.set(st.paths[i].toLowerCase(), i)
       stats.recordedPaths += 1
     } catch {}
   }
 
-  const recordPaths = (values) => {
+  const recordPaths = (st, values) => {
     try {
       if (!Array.isArray(values)) return
-      for (const value of values) touchPath(value)
+      for (const value of values) touchPath(st, value)
     } catch {}
   }
 
-  // ---- 数据来源 2：token-guard artifact -----------------------------------
+  // ---- 数据来源 2：token-trim artifact（全局清单，只读；各会话按需取尾部） ----
 
   const readArtifacts = () => {
     try {
@@ -181,145 +206,171 @@ export function apply(ctx, config = {}) {
       .catch(() => {})
   }
 
-  // ---- 重建（唯一入口；事件点调用） ---------------------------------------
+  // ---- 重建（唯一入口；只重建指定会话，绝不影响其它会话） ------------------
 
-  const rebuild = (reason = 'manual') => {
+  const rebuild = (sessionId, reason = 'manual') => {
     try {
+      const st = states.get(sessionId)
+      if (!st) return ''
       const artifacts = readArtifacts()
-      const built = R.buildIndex({ paths: paths.slice(), artifacts, step: state.step, compactions: state.compactions, limits: cfg })
+      const built = R.buildIndex({ paths: st.paths.slice(), artifacts, step: st.step, compactions: st.compactions, limits: cfg })
       const text = built.text || ''
       stats.rebuilds += 1
       // 关键：字符串没变就丢掉（同值 → 不产生新的 system 消息）
-      if (text === state.text) {
+      if (text === st.text) {
         stats.unchanged += 1
-        return state.text
+        return st.text
       }
-      state.text = text
-      state.reason = reason
-      state.rebuiltAt = Date.now()
+      st.text = text
+      st.reason = reason
+      st.rebuiltAt = Date.now()
       scheduleAudit({
         reason,
-        step: state.step,
+        session: sessionId,
+        step: st.step,
         chars: built.chars,
         estTokens: built.estTokens,
         paths: built.pathLines,
         artifacts: built.artifactLines,
-        injection: state.injection,
+        injection: st.injection,
       })
-      return state.text
+      return st.text
     } catch {
-      return state.text // 失败开放：保持上一次
+      return states.get(sessionId)?.text || '' // 失败开放：保持上一次
     }
   }
 
-  // ---- 注入（封装在一处，便于替换注入方式） -------------------------------
+  // ---- 注入：每个 agent 挂到自己的 systemPrompt（per-agent 隔离） -----------
 
-  const installInjection = () => {
-    if (cfg.injectMode === 'none') {
-      state.injection = 'none'
-      return
-    }
-    const section = {
-      name: cfg.sectionName,
-      order: cfg.sectionOrder,
-      interpolate: false,
-      text: () => state.text,
-    }
-    const systemPrompt = resolveSystemPrompt(ctx)
-    if (systemPrompt && typeof systemPrompt.section === 'function') {
-      try {
-        sections.set('global', systemPrompt.section(section))
-        state.injection = 'global'
-        return
-      } catch {
-        // 注册失败（例如重名）→ 落到 per-agent 路径，并在审计里可见
-      }
-    }
-    state.injection = 'agent'
-    // 退化：全局 section 注册失败（如重名）时，挂到每个 agent 的 scope 上（dsh-memory-local 的写法）
-    on('agent/created', (payload) => {
-      try {
-        const agent = payload?.agent
-        if (!agent?.id) return
-        const scoped = agent.ctx?.systemPrompt ?? agent.ctx?.get?.('systemPrompt')
-        if (!scoped || typeof scoped.section !== 'function') {
-          state.injection = 'none'
-          return
-        }
-        sections.set(agent.id, scoped.section(section))
-      } catch {
-        state.injection = 'none'
-      }
-    })
-    on('agent/disposed', (payload) => {
-      try {
-        sections.get(payload?.agent?.id)?.()
-        sections.delete(payload?.agent?.id)
-      } catch {}
-    })
-  }
-
-  // ---- 压缩事件 → 计数 + 重建 --------------------------------------------
-
-  const noteCompaction = (event) => {
+  const attachSection = (agent, sessionId) => {
     try {
+      try {
+        sectionDisposers.get(agent.id)?.()
+      } catch {}
+      sectionDisposers.delete(agent.id)
+      const st = stateFor(sessionId)
+      if (cfg.injectMode === 'none') {
+        st.injection = 'none'
+        return
+      }
+      const scoped = agent.ctx?.systemPrompt ?? agent.ctx?.get?.('systemPrompt')
+      if (!scoped || typeof scoped.section !== 'function') {
+        st.injection = 'none'
+        return
+      }
+      const dispose = scoped.section({
+        name: cfg.sectionName,
+        order: cfg.sectionOrder,
+        interpolate: false,
+        // 只读本会话自己的 state：别的会话 rebuild 不会改变这里的返回值
+        text: () => states.get(sessionId)?.text || '',
+      })
+      sectionDisposers.set(agent.id, dispose)
+      st.injection = 'agent'
+    } catch {
+      const st = states.get(sessionId)
+      if (st) st.injection = 'none'
+    }
+  }
+
+  // ---- 压缩事件 → 计数 + 重建（只作用于事件所属会话） ----------------------
+
+  const noteCompaction = (sessionId, event) => {
+    try {
+      const st = states.get(sessionId)
+      if (!st) return
       const type = E.eventType(event)
       const key = E.compactionKey(event) || `type:${type}`
       if (type === 'compaction/start') {
-        startedCompactions.add(key)
+        st.startedCompactions.add(key)
         return
       }
       if (type === 'compaction/end') {
         // 正常路径在 summary 就计过数；只有"有 start 没有 summary"时才补记
-        if (seenCompactions.has(key) || !startedCompactions.has(key)) return
+        if (st.seenCompactions.has(key) || !st.startedCompactions.has(key)) return
       }
-      if (seenCompactions.has(key)) return
-      seenCompactions.add(key)
-      state.compactions += 1
-      rebuild('compaction')
+      if (st.seenCompactions.has(key)) return
+      st.seenCompactions.add(key)
+      st.compactions += 1
+      rebuild(sessionId, 'compaction')
       // 去重集合不无限增长
-      if (seenCompactions.size > 500) seenCompactions.delete(seenCompactions.values().next().value)
-      if (startedCompactions.size > 500) startedCompactions.delete(startedCompactions.values().next().value)
+      if (st.seenCompactions.size > 500) st.seenCompactions.delete(st.seenCompactions.values().next().value)
+      if (st.startedCompactions.size > 500) st.startedCompactions.delete(st.startedCompactions.values().next().value)
     } catch {}
   }
 
   // ---- 事件接线 -----------------------------------------------------------
 
-  // 会话开始：首次装配时就有索引（内容为空时 rebuild 是 no-op，不写审计）
-  on('session/created', () => {
+  // 会话开始：只初始化/重建这一个会话的索引（内容为空时 rebuild 是 no-op，不写审计）
+  on('session/created', (session) => {
     try {
-      rebuild('start')
-    } catch {}
-  })
-  // 子 agent 也会触发 agent/created：只在“还没有任何索引”时做首次构建，
-  // 避免子 agent 每次创建都白跑一次重建（字符串不变虽不产生事件，但没必要）。
-  on('agent/created', () => {
-    try {
-      if (!state.text) rebuild('start')
+      const sessionId = resolveSessionId(session)
+      if (!sessionId) return
+      stateFor(sessionId)
+      rebuild(sessionId, 'start')
     } catch {}
   })
 
-  // 路径记录 + 步数跟踪：只更新内存，绝不重建文本
+  // 会话离开 store：释放该会话的 state（重开/恢复时会重新走 session/created）
+  on('session/disposed', (session) => {
+    try {
+      const sessionId = resolveSessionId(session)
+      if (sessionId) states.delete(sessionId)
+    } catch {}
+  })
+
+  on('agent/created', (payload) => {
+    try {
+      const agent = payload?.agent
+      if (!agent?.id) return
+      const sessionId = resolveSessionId(agent.session) || agent.id
+      agentSessions.set(agent.id, sessionId)
+      const st = stateFor(sessionId)
+      attachSection(agent, sessionId)
+      // 首次装配时就要有索引（session/created 没赶上时在这里补）
+      if (!st.text) rebuild(sessionId, 'start')
+    } catch {}
+  })
+
+  on('agent/disposed', (payload) => {
+    try {
+      const agent = payload?.agent
+      if (!agent?.id) return
+      sectionDisposers.get(agent.id)?.()
+      sectionDisposers.delete(agent.id)
+      agentSessions.delete(agent.id)
+    } catch {}
+  })
+
+  // 路径记录：只记到执行该工具的会话；绝不重建文本
   on('tools/post-execute', async (exec, result, next) => {
     try {
-      const toolName = exec?.name ?? exec?.tool?.name
-      const found = S.extractPaths(toolName, exec?.arguments)
-      if (found.length) recordPaths(found)
+      const sessionId = sessionIdOfAgent(exec?.agent) || (typeof exec?.sessionId === 'string' ? exec.sessionId : '')
+      if (sessionId) {
+        const st = stateFor(sessionId)
+        const toolName = exec?.name ?? exec?.tool?.name
+        const found = S.extractPaths(toolName, exec?.arguments)
+        if (found.length) recordPaths(st, found)
+      }
     } catch {}
     return next()
   })
 
   on('agent/pre-step', (payload, next) => {
     try {
-      const step = Number(payload?.step)
-      if (Number.isFinite(step)) state.step = Math.max(state.step, step)
-      // 退化路径：拿不到 session/event 时，从进入本步的消息里识别压缩总结
-      if (!sawSessionEvent) {
-        const key = E.detectSummaryText(payload?.messages)
-        if (key && !seenSummaries.has(key)) {
-          seenSummaries.add(key)
-          state.compactions += 1
-          rebuild('compaction')
+      const sessionId = sessionIdOfAgent(payload?.agent)
+      if (sessionId) {
+        const st = stateFor(sessionId)
+        const step = Number(payload?.step)
+        if (Number.isFinite(step)) st.step = Math.max(st.step, step)
+        // 退化路径：拿不到 session/event 时，从进入本步的消息里识别压缩总结
+        if (!st.sawSessionEvent) {
+          const key = E.detectSummaryText(payload?.messages)
+          if (key && !st.seenSummaries.has(key)) {
+            st.seenSummaries.add(key)
+            st.compactions += 1
+            rebuild(sessionId, 'compaction')
+          }
         }
       }
     } catch {}
@@ -327,52 +378,80 @@ export function apply(ctx, config = {}) {
   })
 
   // 主路径：session/event 的压缩事件（真实日志里是 compaction/start|summary|end）
-  // 兼容一参/两参签名（C3）：真实签名可能是 (event) 或 (session, event)。
+  // 真实签名为 (session, event)；兼容一参签名（只有 event）→ 仅当只有一个会话时才归属。
   on('session/event', (a, b) => {
     try {
-      const event = b ?? a
-      sawSessionEvent = true
-      if (E.isCompactionEvent(event)) noteCompaction(event)
+      const hasPair = b !== undefined
+      const session = hasPair ? a : null
+      const event = hasPair ? b : a
+      let sessionId = resolveSessionId(session)
+      if (!sessionId && states.size === 1) sessionId = states.keys().next().value
+      if (!sessionId) return
+      const st = stateFor(sessionId)
+      st.sawSessionEvent = true
+      if (E.isCompactionEvent(event)) noteCompaction(sessionId, event)
     } catch {}
   })
-  // 若某个版本直接以命名事件广播压缩总结，也接住
+  // 若某个版本直接以命名事件广播压缩总结，也接住（带 session 归属优先，否则仅唯一会话）
   on('compaction/summary', (payload) => {
     try {
-      noteCompaction(payload?.event ?? payload)
+      const event = payload?.event ?? payload
+      let sessionId = resolveSessionId(payload?.session) || (typeof payload?.sessionId === 'string' ? payload.sessionId : '')
+      if (!sessionId && states.size === 1) sessionId = states.keys().next().value
+      if (sessionId && states.has(sessionId)) noteCompaction(sessionId, event)
     } catch {}
   })
 
-  installInjection()
-
-  // 插件卸载/作用域销毁时释放所有 section（全局注册与 agent 作用域注册都覆盖）
+  // 插件卸载/作用域销毁时释放所有 per-agent section
   try {
     if (typeof ctx?.effect === 'function') {
       ctx.effect(() => () => {
-        for (const dispose of sections.values()) {
+        for (const dispose of sectionDisposers.values()) {
           try {
             dispose?.()
           } catch {}
         }
-        sections.clear()
+        sectionDisposers.clear()
+        agentSessions.clear()
+        states.clear()
       })
     }
   } catch {}
 
   // ---- 显式入口（手动重建 / 诊断） ---------------------------------------
 
+  const latestState = () => {
+    let latest = null
+    for (const st of states.values()) {
+      if (!latest || st.rebuiltAt >= latest.rebuiltAt) latest = st
+    }
+    return latest
+  }
+
   const api = {
-    rebuild: (reason = 'manual') => rebuild(reason),
+    // rebuild(reason, sessionId?)：不传 sessionId 时重建所有已知会话
+    rebuild: (reason = 'manual', sessionId = null) => {
+      if (sessionId) return rebuild(String(sessionId), reason)
+      let last = ''
+      for (const id of [...states.keys()]) last = rebuild(id, reason)
+      return last
+    },
+    textFor: (sessionId) => states.get(sessionId)?.text || '',
     get text() {
-      return state.text
+      return latestState()?.text || ''
     },
     get stats() {
+      const latest = latestState()
+      let paths = 0
+      for (const st of states.values()) paths += st.paths.length
       return {
         ...stats,
-        paths: paths.length,
-        compactions: state.compactions,
-        reason: state.reason,
-        builtAt: state.rebuiltAt,
-        injection: state.injection,
+        sessions: states.size,
+        paths,
+        compactions: latest?.compactions ?? 0,
+        reason: latest?.reason ?? '',
+        builtAt: latest?.rebuiltAt ?? 0,
+        injection: latest?.injection ?? 'agent',
       }
     },
   }
