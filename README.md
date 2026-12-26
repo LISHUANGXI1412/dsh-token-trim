@@ -1,6 +1,12 @@
 # dsh-token-trim
 
-> If this plugin helps you, consider giving the repo a star ⭐: https://github.com/LISHUANGXI1412/dsh-token-trim
+[![npm version](https://img.shields.io/npm/v/dsh-token-trim?style=flat-square)](https://www.npmjs.com/package/dsh-token-trim)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-token-trim?style=flat-square)](https://www.npmjs.com/package/dsh-token-trim)
+[![license](https://img.shields.io/github/license/LISHUANGXI1412/dsh-token-trim?style=flat-square)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/LISHUANGXI1412/dsh-token-trim?style=flat-square)](https://github.com/LISHUANGXI1412/dsh-token-trim/stargazers)
+[![GitHub issues](https://img.shields.io/github/issues/LISHUANGXI1412/dsh-token-trim?style=flat-square)](https://github.com/LISHUANGXI1412/dsh-token-trim/issues)
+
+> **Using it?** ⭐ [Star the repo](https://github.com/LISHUANGXI1412/dsh-token-trim) to follow releases — and [open an issue](https://github.com/LISHUANGXI1412/dsh-token-trim/issues) for bugs or ideas.
 
 Trim tool results **before they enter the model context** — structural summaries, head/tail caps, repeat
 deltas, and an artifact spill you can search back. Ships with a context index and a **measured savings view**

@@ -1,0 +1,42 @@
+name: Bug report
+description: Something went wrong, or a rewrite behaved unexpectedly.
+labels: ["bug"]
+body:
+  - type: input
+    id: plugin-version
+    attributes:
+      label: dsh-token-trim version
+      placeholder: "0.11.0"
+    validations:
+      required: true
+  - type: input
+    id: dsh-version
+    attributes:
+      label: DSH version
+      placeholder: "0.3.0-rc.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - dsh plugin add dsh-token-trim
+        - npm / other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Please remove secrets, tokens and private paths first.
+      render: shell
+    validations:
+      required: false

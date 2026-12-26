@@ -159,6 +159,9 @@ window.__ModuleLoader__.load({
       guidChars: 'chars',
       guidLoading: 'Loading…',
       guidTooLong: 'Too long',
+      footStar: 'Star on GitHub',
+      footIssues: 'Issues / feedback',
+      footNote: 'If token-trim saves your context, a Star helps more people find it — bugs and ideas are welcome in Issues.',
     })
     Object.assign(ZH, {
       winTitle: '上下文窗口',
@@ -204,6 +207,9 @@ window.__ModuleLoader__.load({
       guidChars: '字',
       guidLoading: '读取中…',
       guidTooLong: '超出上限',
+      footStar: 'GitHub 点 Star',
+      footIssues: '问题反馈',
+      footNote: '如果 token-trim 帮你省了上下文，点个 Star 能让更多人看到它；bug 与建议请直接提 Issue。',
     })
 
     const CSS = [
@@ -235,6 +241,9 @@ window.__ModuleLoader__.load({
       '.tg_big { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }',
       '.tg_meta { font-size: 11px; opacity: .65; }',
       '.tg_note { font-size: 11px; opacity: .55; line-height: 1.5; }',
+      '.tg_foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 2px; }',
+      '.tg_link { font-size: 12px; color: inherit; opacity: .85; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }',
+      '.tg_link:hover { opacity: 1; }',
       '.tg_warn { font-size: 12px; color: #d97706; }',
       '.tg_err { font-size: 12px; color: #dc2626; }',
       '.tg_table { width: 100%; border-collapse: collapse; font-size: 12px; }',
@@ -656,6 +665,17 @@ window.__ModuleLoader__.load({
           err ? h('span', { className: 'tg_err' }, err) : null))
     }
 
+    const REPO_URL = 'https://github.com/LISHUANGXI1412/dsh-token-trim'
+
+    // 视图底部的 GitHub 入口：安装与使用都在 DSH 内，这里是把用户带回仓库的唯一触点。
+    function Footer(props) {
+      const t = props.t
+      return h('div', { className: 'tg_foot' },
+        h('a', { className: 'tg_link', href: REPO_URL, target: '_blank', rel: 'noopener noreferrer' }, '★ ' + t('footStar')),
+        h('a', { className: 'tg_link', href: REPO_URL + '/issues', target: '_blank', rel: 'noopener noreferrer' }, t('footIssues')),
+        h('span', { className: 'tg_note' }, t('footNote')))
+    }
+
     // Settings 里的独立小节（原先属于 dsh-context-kit 的 settings.section）。
     function WindowPanel(props) {
       return h('div', { className: 'tg_view' },
@@ -664,7 +684,8 @@ window.__ModuleLoader__.load({
           h('p', null, props.t('winHint'))),
         WindowCard({ t: props.t, api: props.api }),
         SessionCard({ t: props.t, api: props.api, sessionId: props.sessionId || '' }),
-        GuidelinesCard({ t: props.t, api: props.api }))
+        GuidelinesCard({ t: props.t, api: props.api }),
+        h(Footer, { t: props.t }))
     }
 
     function Panel(props) {
@@ -903,7 +924,8 @@ window.__ModuleLoader__.load({
           h('button', { className: 'tg_btn', type: 'button', onClick: function () { setAuto(function (value) { return !value }) } },
             auto ? t('auto') : t('paused')),
           updatedAt ? h('span', { className: 'tg_meta' }, t('updated') + ' ' + new Date(updatedAt).toLocaleTimeString()) : null),
-        ...rows)
+        ...rows,
+        h(Footer, { t: t }))
     }
 
     return {

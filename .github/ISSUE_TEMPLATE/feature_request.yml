@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest a new rule, tuning option, or integration.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you hitting?
+      description: A concrete task, tool output or session where token-trim could help more.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like it to do?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: dsh-token-trim version
+      placeholder: "0.11.0"

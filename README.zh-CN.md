@@ -1,5 +1,13 @@
 # dsh-token-trim
 
+[![npm 版本](https://img.shields.io/npm/v/dsh-token-trim?style=flat-square)](https://www.npmjs.com/package/dsh-token-trim)
+[![npm 月下载](https://img.shields.io/npm/dm/dsh-token-trim?style=flat-square)](https://www.npmjs.com/package/dsh-token-trim)
+[![license](https://img.shields.io/github/license/LISHUANGXI1412/dsh-token-trim?style=flat-square)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/LISHUANGXI1412/dsh-token-trim?style=flat-square)](https://github.com/LISHUANGXI1412/dsh-token-trim/stargazers)
+[![GitHub issues](https://img.shields.io/github/issues/LISHUANGXI1412/dsh-token-trim?style=flat-square)](https://github.com/LISHUANGXI1412/dsh-token-trim/issues)
+
+> 在用？⭐ [点 Star 追更](https://github.com/LISHUANGXI1412/dsh-token-trim)，遇到问题或想要新规则直接[提 Issue](https://github.com/LISHUANGXI1412/dsh-token-trim/issues)。
+
 在工具结果**进入模型上下文之前**就把它们修剪掉——结构化摘要、头尾截断、重复差分，以及可搜索回读的 artifact 外溢。自带上下文索引，以及对话内的**实测节省**视图。
 
 > 不是代理，也不是需要你信任的中间件：每一次改写都可以复现，原始内容始终在磁盘上，模型可以用 `guard_query` 读回原文。

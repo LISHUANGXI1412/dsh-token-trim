@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Docs & README
+    url: https://github.com/LISHUANGXI1412/dsh-token-trim#readme
+    about: Install, configuration and the rules list.
